@@ -1,0 +1,6 @@
+{
+  "name": "AirGrab",
+  "description": "Magical air-gesture screenshot capture and peer-to-peer spatial transfer powered by MediaPipe HandLandmarker and WebRTC.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
