@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Bluetooth, Hand, Sparkles, X } from 'lucide-react';
+import { Bluetooth, Hand, Settings, Sparkles, X } from 'lucide-react';
+import { PermissionsSettingsView } from './components/PermissionsSettingsView';
 import { ReceiverView } from './components/ReceiverView';
 import { SenderView } from './components/SenderView';
 import { useMediaPipeHands } from './hooks/useMediaPipeHands';
@@ -10,71 +11,63 @@ import type {
   PeerSignalMessage,
 } from './types/airgrab';
 import {
-  captureFallbackScreen,
+  captureDashboardInterface,
   captureFromDisplayVideo,
 } from './utils/screenCapture';
 
-type ActiveScreen = 'home' | 'sender' | 'receiver';
+type ActiveScreen = 'home' | 'sender' | 'receiver' | 'settings';
 
 export default function App() {
   const [screen, setScreen] = useState<ActiveScreen>('home');
+  const returnScreenRef = useRef<'home' | 'sender' | 'receiver'>('home');
   const [codeInput, setCodeInput] = useState('');
 
   const role: DeviceRole = screen === 'receiver' ? 'receiver' : 'sender';
 
-  // Persistent offscreen display video + stream so switching views or windows never drops frames
+  // Screen share & Wake Lock state
   const [screenActive, setScreenActive] = useState(false);
+  const [screenMessage, setScreenMessage] = useState<string | null>(null);
+  const [wakeLockActive, setWakeLockActive] = useState(false);
   const displayStreamRef = useRef<MediaStream | null>(null);
   const internalDisplayVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewDisplayVideoRef = useRef<HTMLVideoElement | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
 
-  // Transfer state + cache of recent grabs so TRANSFER_ALLOW always resolves exact ID
+  // Sender state
   const [lastSent, setLastSent] = useState<CapturedScreenshot | null>(null);
-  const sentCacheRef = useRef<Map<string, CapturedScreenshot>>(new Map());
-  const [incomingOfferId, setIncomingOfferId] = useState<string | null>(null);
-  const incomingOfferIdRef = useRef<string | null>(null);
-  const [transferring, setTransferring] = useState(false);
-  const [received, setReceived] = useState<CapturedScreenshot | null>(null);
+  const [sendStatus, setSendStatus] = useState<string | null>(null);
+
+  // Receiver locked queue + large floating popup + revealed history
+  const [pendingLocked, setPendingLocked] = useState<CapturedScreenshot[]>([]);
+  const pendingLockedRef = useRef<CapturedScreenshot[]>([]);
+  const [popupScreenshot, setPopupScreenshot] =
+    useState<CapturedScreenshot | null>(null);
+  const [recentRevealed, setRecentRevealed] = useState<CapturedScreenshot[]>([]);
 
   useEffect(() => {
-    incomingOfferIdRef.current = incomingOfferId;
-  }, [incomingOfferId]);
+    pendingLockedRef.current = pendingLocked;
+  }, [pendingLocked]);
 
   const sendSignalRef = useRef<(msg: PeerSignalMessage) => boolean>(() => false);
   const peerStateRef = useRef<string>('disconnected');
+  const roomCodeRef = useRef<string>('');
+  const screenActiveRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    screenActiveRef.current = screenActive;
+  }, [screenActive]);
 
   const handlePeerMessage = useCallback((msg: PeerSignalMessage) => {
-    if (msg.type === 'SCREENSHOT_READY') {
-      setIncomingOfferId(msg.id);
-      setTransferring(false);
-    } else if (msg.type === 'TRANSFER_ALLOW') {
-      const cached =
-        sentCacheRef.current.get(msg.id) ??
-        Array.from(sentCacheRef.current.values()).pop() ??
-        null;
-      if (cached) {
-        sendSignalRef.current({
-          type: 'SCREENSHOT_DATA',
-          id: cached.id,
-          dataUrl: cached.dataUrl,
-          width: cached.width,
-          height: cached.height,
-          timestamp: cached.timestamp,
-        });
-      }
-    } else if (msg.type === 'TRANSFER_DENY') {
-      // Nothing extra needed; Sender remains ready
-    } else if (msg.type === 'SCREENSHOT_DATA') {
-      setIncomingOfferId(null);
-      setTransferring(false);
-      setReceived({
+    if (msg.type === 'SCREENSHOT_DATA') {
+      const incoming: CapturedScreenshot = {
         id: msg.id,
         dataUrl: msg.dataUrl,
         width: msg.width,
         height: msg.height,
         timestamp: msg.timestamp,
-      });
+      };
+      // Hold incoming screenshot in locked state — do NOT display until Fist -> Open Palm reveal
+      setPendingLocked((prev) => [...prev, incoming]);
     }
   }, []);
 
@@ -86,7 +79,19 @@ export default function App() {
   useEffect(() => {
     sendSignalRef.current = peer.sendSignal;
     peerStateRef.current = peer.connectionState;
-  }, [peer.sendSignal, peer.connectionState]);
+    roomCodeRef.current = peer.roomCode;
+  }, [peer.sendSignal, peer.connectionState, peer.roomCode]);
+
+  // Persist room code lightly in sessionStorage to survive WebView reloads
+  useEffect(() => {
+    if (peer.roomCode) {
+      try {
+        sessionStorage.setItem('aerosnap_room_code', peer.roomCode);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [peer.roomCode]);
 
   const setDisplayPreviewElement = useCallback((el: HTMLVideoElement | null) => {
     previewDisplayVideoRef.current = el;
@@ -96,38 +101,90 @@ export default function App() {
     }
   }, []);
 
-  const stopScreenShare = useCallback(() => {
-    if (displayStreamRef.current) {
-      displayStreamRef.current.getTracks().forEach((t) => t.stop());
-      displayStreamRef.current = null;
+  const acquireWakeLock = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return;
+    if (wakeLockRef.current) return;
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      wakeLockRef.current = sentinel;
+      setWakeLockActive(true);
+      sentinel.addEventListener('release', () => {
+        if (wakeLockRef.current === sentinel) {
+          wakeLockRef.current = null;
+          setWakeLockActive(false);
+        }
+      });
+    } catch {
+      setWakeLockActive(false);
     }
-    if (internalDisplayVideoRef.current) {
-      internalDisplayVideoRef.current.srcObject = null;
-    }
-    if (previewDisplayVideoRef.current) {
-      previewDisplayVideoRef.current.srcObject = null;
-    }
-    if (wakeLockRef.current) {
-      void wakeLockRef.current.release().catch(() => {});
-      wakeLockRef.current = null;
-    }
-    setScreenActive(false);
   }, []);
 
+  const releaseWakeLock = useCallback(async () => {
+    if (wakeLockRef.current) {
+      try {
+        await wakeLockRef.current.release();
+      } catch {
+        // ignore
+      }
+      wakeLockRef.current = null;
+      setWakeLockActive(false);
+    }
+  }, []);
+
+  const toggleWakeLock = useCallback(async () => {
+    if (wakeLockRef.current) {
+      await releaseWakeLock();
+    } else {
+      await acquireWakeLock();
+    }
+  }, [acquireWakeLock, releaseWakeLock]);
+
+  const stopScreenShare = useCallback(
+    (silent = false) => {
+      if (displayStreamRef.current) {
+        displayStreamRef.current.getTracks().forEach((t) => t.stop());
+        displayStreamRef.current = null;
+      }
+      if (internalDisplayVideoRef.current) {
+        internalDisplayVideoRef.current.srcObject = null;
+      }
+      if (previewDisplayVideoRef.current) {
+        previewDisplayVideoRef.current.srcObject = null;
+      }
+      void releaseWakeLock();
+      setScreenActive(false);
+      if (!silent) {
+        setScreenMessage('Screen sharing stopped.');
+      }
+    },
+    [releaseWakeLock]
+  );
+
+  // Must be called directly inside the Share Screen button click handler
   const startScreenShare = useCallback(async () => {
-    if (displayStreamRef.current) return;
+    if (displayStreamRef.current) {
+      stopScreenShare(false);
+      return;
+    }
+
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getDisplayMedia !== 'function'
     ) {
+      setScreenActive(false);
+      setScreenMessage(
+        'Screen sharing is unavailable in this mobile browser or WebView. Grab will capture the live dashboard interface instead.'
+      );
       return;
     }
+
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 15, max: 30 } },
+        video: true,
         audio: false,
       });
+
       displayStreamRef.current = stream;
 
       if (!internalDisplayVideoRef.current) {
@@ -147,117 +204,128 @@ export default function App() {
 
       const [track] = stream.getVideoTracks();
       if (track) {
-        track.addEventListener('ended', () => stopScreenShare());
+        track.addEventListener('ended', () => stopScreenShare(false));
       }
-      if ('wakeLock' in navigator) {
-        try {
-          wakeLockRef.current = await navigator.wakeLock.request('screen');
-        } catch {
-          // ignore
-        }
-      }
+
+      await acquireWakeLock();
       setScreenActive(true);
-    } catch {
+      setScreenMessage('Screen sharing active.');
+    } catch (err) {
       setScreenActive(false);
+      const name = err instanceof DOMException ? err.name : '';
+      if (name === 'NotSupportedError' || err instanceof TypeError) {
+        setScreenMessage(
+          'Screen sharing is not supported in this browser/WebView. Grab will capture the live dashboard interface instead.'
+        );
+      } else if (name === 'NotAllowedError' || name === 'AbortError') {
+        setScreenMessage(
+          'Screen share prompt was canceled or blocked. Tap Share Screen to retry, or tap Grab to capture the dashboard view.'
+        );
+      } else {
+        setScreenMessage(
+          'Unable to start screen share here. Grab will capture the live dashboard interface instead.'
+        );
+      }
     }
-  }, [stopScreenShare]);
+  }, [acquireWakeLock, stopScreenShare]);
 
   useEffect(() => {
     return () => {
-      stopScreenShare();
+      stopScreenShare(true);
     };
   }, [stopScreenShare]);
 
+  const handsRef = useRef<{
+    getCameraVideoElement: () => HTMLVideoElement | null;
+    isMirrored: boolean;
+  }>({
+    getCameraVideoElement: () => null,
+    isMirrored: true,
+  });
+
+  // Sender: capture active screen share OR live dashboard interface and send immediately
   const handleGrab = useCallback(() => {
     let cap: CapturedScreenshot | null = null;
     if (displayStreamRef.current && internalDisplayVideoRef.current) {
       cap = captureFromDisplayVideo(internalDisplayVideoRef.current);
     }
     if (!cap) {
-      cap = captureFallbackScreen();
+      cap = captureDashboardInterface({
+        cameraVideo: handsRef.current.getCameraVideoElement(),
+        isMirrored: handsRef.current.isMirrored,
+        roomCode: roomCodeRef.current,
+        peerConnected: peerStateRef.current === 'connected',
+        screenActive: screenActiveRef.current,
+      });
     }
 
-    // Keep last 5 grabs in cache
-    sentCacheRef.current.set(cap.id, cap);
-    if (sentCacheRef.current.size > 5) {
-      const oldestKey = sentCacheRef.current.keys().next().value;
-      if (oldestKey) sentCacheRef.current.delete(oldestKey);
-    }
     setLastSent(cap);
 
     if (peerStateRef.current === 'connected') {
-      sendSignalRef.current({
-        type: 'SCREENSHOT_READY',
+      const sent = sendSignalRef.current({
+        type: 'SCREENSHOT_DATA',
         id: cap.id,
+        dataUrl: cap.dataUrl,
         width: cap.width,
         height: cap.height,
         timestamp: cap.timestamp,
       });
+      setSendStatus(
+        sent ? 'Captured & sent to Receiver' : 'Captured — send failed, retry'
+      );
+    } else {
+      setSendStatus('Captured locally — pair a Receiver to send');
     }
   }, []);
 
-  const handleAllow = useCallback(() => {
-    const offerId = incomingOfferIdRef.current;
-    if (!offerId) return;
-    setTransferring(true);
-    sendSignalRef.current({
-      type: 'TRANSFER_ALLOW',
-      id: offerId,
-    });
-  }, []);
-
-  const handleDeny = useCallback(() => {
-    const offerId = incomingOfferIdRef.current;
-    if (!offerId) return;
-    setIncomingOfferId(null);
-    setTransferring(false);
-    sendSignalRef.current({
-      type: 'TRANSFER_DENY',
-      id: offerId,
-    });
+  // Receiver: reveal oldest locked screenshot in large floating popup on Fist -> Open Palm
+  const handleRevealPending = useCallback(() => {
+    const queue = pendingLockedRef.current;
+    if (queue.length === 0) return;
+    const [nextToReveal, ...rest] = queue;
+    setPendingLocked(rest);
+    setPopupScreenshot(nextToReveal);
+    setRecentRevealed((prev) => [
+      nextToReveal,
+      ...prev.filter((i) => i.id !== nextToReveal.id).slice(0, 8),
+    ]);
   }, []);
 
   const hands = useMediaPipeHands({
     role,
-    active: screen !== 'home',
+    active: screen === 'sender' || screen === 'receiver',
     onGrab: handleGrab,
-    onRelease: handleAllow,
+    onRelease: handleRevealPending,
   });
 
-  // Upfront permissions on launch (Camera + Notifications + Bluetooth availability check)
-  const upfrontRequestedRef = useRef(false);
   useEffect(() => {
-    if (upfrontRequestedRef.current) return;
-    upfrontRequestedRef.current = true;
+    handsRef.current = {
+      getCameraVideoElement: hands.getCameraVideoElement,
+      isMirrored: hands.isMirrored,
+    };
+  }, [hands.getCameraVideoElement, hands.isMirrored]);
 
-    void hands.enableCamera();
-
-    if (
-      typeof window !== 'undefined' &&
-      'Notification' in window &&
-      Notification.permission === 'default'
-    ) {
-      void Notification.requestPermission().catch(() => {});
-    }
-  }, [hands]);
-
-  const openSender = () => {
-    setScreen('sender');
-    if (hands.permissionState !== 'granted') {
-      void hands.enableCamera();
-    }
-    // getDisplayMedia requires a user gesture: request immediately on Sender tap
-    if (!screenActive) {
-      void startScreenShare();
-    }
+  const handleBackToHome = () => {
+    hands.disableCamera();
+    setScreen('home');
   };
 
-  const openReceiver = () => {
-    setScreen('receiver');
-    if (hands.permissionState !== 'granted') {
-      void hands.enableCamera();
-    }
+  const openSettings = (from: 'home' | 'sender' | 'receiver') => {
+    returnScreenRef.current = from;
+    setScreen('settings');
   };
+
+  if (screen === 'settings') {
+    return (
+      <PermissionsSettingsView
+        cameraState={hands.permissionState}
+        wakeLockActive={wakeLockActive}
+        onEnableCamera={() => hands.enableCamera()}
+        onToggleWakeLock={toggleWakeLock}
+        onBack={() => setScreen(returnScreenRef.current)}
+      />
+    );
+  }
 
   if (screen === 'sender') {
     return (
@@ -267,16 +335,24 @@ export default function App() {
         setDisplayPreviewElement={setDisplayPreviewElement}
         cameraState={hands.permissionState}
         modelLoading={hands.modelLoading}
-        cameraError={hands.errorMessage}
+        statusMessage={hands.statusMessage}
+        backgroundNotice={hands.backgroundNotice}
+        gestureHint={hands.gestureHint}
+        facingMode={hands.facingMode}
+        isMirrored={hands.isMirrored}
         screenActive={screenActive}
+        screenMessage={screenMessage}
         peerState={peer.connectionState}
         roomCode={peer.roomCode}
         chargeProgress={hands.chargeProgress}
         lastSent={lastSent}
-        onBack={() => setScreen('home')}
+        sendStatus={sendStatus}
+        onBack={handleBackToHome}
+        onOpenSettings={() => openSettings('sender')}
         onEnableCamera={() => void hands.enableCamera()}
+        onFlipCamera={() => void hands.flipCamera()}
         onStartScreenShare={() => void startScreenShare()}
-        onStopScreenShare={stopScreenShare}
+        onStopScreenShare={() => stopScreenShare(false)}
         onGrab={handleGrab}
       />
     );
@@ -289,28 +365,35 @@ export default function App() {
         canvasRef={hands.canvasRef}
         cameraState={hands.permissionState}
         modelLoading={hands.modelLoading}
-        cameraError={hands.errorMessage}
+        statusMessage={hands.statusMessage}
+        backgroundNotice={hands.backgroundNotice}
+        gestureHint={hands.gestureHint}
+        facingMode={hands.facingMode}
+        isMirrored={hands.isMirrored}
         peerState={peer.connectionState}
         roomCode={peer.roomCode}
         chargeProgress={hands.chargeProgress}
-        hasIncomingOffer={incomingOfferId !== null}
-        transferring={transferring}
-        received={received}
-        onBack={() => setScreen('home')}
+        pendingCount={pendingLocked.length}
+        popupScreenshot={popupScreenshot}
+        recentRevealed={recentRevealed}
+        onBack={handleBackToHome}
+        onOpenSettings={() => openSettings('receiver')}
         onEnableCamera={() => void hands.enableCamera()}
-        onAllow={handleAllow}
-        onDeny={handleDeny}
+        onFlipCamera={() => void hands.flipCamera()}
+        onRevealPending={handleRevealPending}
+        onSelectPopup={(item) => setPopupScreenshot(item)}
+        onClosePopup={() => setPopupScreenshot(null)}
       />
     );
   }
 
   return (
     <div className="min-h-screen bg-white text-neutral-950 flex items-center justify-center p-6">
-      <div className="w-full max-w-sm flex flex-col gap-5">
+      <div className="w-full max-w-sm flex flex-col gap-4">
         <div className="grid grid-cols-2 gap-4">
           <button
             type="button"
-            onClick={openSender}
+            onClick={() => setScreen('sender')}
             className="h-44 rounded-3xl border border-neutral-200 bg-white hover:bg-neutral-50 active:scale-[0.99] transition-all flex flex-col items-center justify-center gap-3 cursor-pointer"
           >
             <Hand className="w-8 h-8 text-neutral-900" />
@@ -321,7 +404,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={openReceiver}
+            onClick={() => setScreen('receiver')}
             className="h-44 rounded-3xl border border-neutral-200 bg-white hover:bg-neutral-50 active:scale-[0.99] transition-all flex flex-col items-center justify-center gap-3 cursor-pointer"
           >
             <Sparkles className="w-8 h-8 text-neutral-900" />
@@ -400,6 +483,15 @@ export default function App() {
             </form>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={() => openSettings('home')}
+          className="min-h-[44px] w-full rounded-2xl border border-neutral-200 bg-white hover:bg-neutral-50 text-xs font-medium text-neutral-700 flex items-center justify-center gap-2 cursor-pointer"
+        >
+          <Settings className="w-4 h-4" />
+          <span>Permissions & Settings</span>
+        </button>
       </div>
     </div>
   );

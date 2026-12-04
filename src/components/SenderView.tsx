@@ -1,4 +1,13 @@
-import { ArrowLeft, Camera, Hand, Monitor } from 'lucide-react';
+import {
+  ArrowLeft,
+  Camera,
+  CheckCircle2,
+  Hand,
+  Monitor,
+  Settings,
+  SwitchCamera,
+} from 'lucide-react';
+import type { CameraFacingMode } from '../hooks/useMediaPipeHands';
 import type {
   CameraPermissionState,
   CapturedScreenshot,
@@ -11,14 +20,22 @@ interface SenderViewProps {
   setDisplayPreviewElement: (el: HTMLVideoElement | null) => void;
   cameraState: CameraPermissionState;
   modelLoading: boolean;
-  cameraError: string | null;
+  statusMessage: string | null;
+  backgroundNotice: string | null;
+  gestureHint: string;
+  facingMode: CameraFacingMode;
+  isMirrored: boolean;
   screenActive: boolean;
+  screenMessage: string | null;
   peerState: PeerConnectionState;
   roomCode: string;
   chargeProgress: number;
   lastSent: CapturedScreenshot | null;
+  sendStatus: string | null;
   onBack: () => void;
+  onOpenSettings: () => void;
   onEnableCamera: () => void;
+  onFlipCamera: () => void;
   onStartScreenShare: () => void;
   onStopScreenShare: () => void;
   onGrab: () => void;
@@ -30,14 +47,22 @@ export function SenderView({
   setDisplayPreviewElement,
   cameraState,
   modelLoading,
-  cameraError,
+  statusMessage,
+  backgroundNotice,
+  gestureHint,
+  facingMode,
+  isMirrored,
   screenActive,
+  screenMessage,
   peerState,
   roomCode,
   chargeProgress,
   lastSent,
+  sendStatus,
   onBack,
+  onOpenSettings,
   onEnableCamera,
+  onFlipCamera,
   onStartScreenShare,
   onStopScreenShare,
   onGrab,
@@ -54,23 +79,42 @@ export function SenderView({
           <span>Sender</span>
         </button>
 
-        <div className="text-xs font-mono text-neutral-500">
-          {peerState === 'connected'
-            ? `Connected · ${roomCode}`
-            : roomCode
-              ? `Code ${roomCode}`
-              : 'Unpaired'}
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-mono text-neutral-500">
+            {peerState === 'connected'
+              ? `Connected · ${roomCode}`
+              : roomCode
+                ? `Code ${roomCode}`
+                : 'Unpaired'}
+          </span>
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="Permissions and Settings"
+            className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-neutral-100 flex items-center justify-center text-neutral-700 cursor-pointer"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
         </div>
       </header>
 
       <main className="flex-1 max-w-xl w-full mx-auto px-4 py-6 flex flex-col gap-4">
+        {backgroundNotice && (
+          <div
+            role="status"
+            className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
+          >
+            {backgroundNotice}
+          </div>
+        )}
+
         <div className="relative aspect-[4/3] w-full rounded-2xl border border-neutral-200 bg-neutral-50 overflow-hidden">
           <video
             ref={setVideoElement}
             playsInline
             muted
             autoPlay
-            className={`w-full h-full object-cover scale-x-[-1] ${
+            className={`w-full h-full object-cover ${isMirrored ? 'scale-x-[-1]' : ''} ${
               cameraState === 'granted' ? 'opacity-100' : 'opacity-0'
             }`}
           />
@@ -80,32 +124,60 @@ export function SenderView({
           />
 
           {cameraState !== 'granted' && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center p-4 gap-3">
+            <div className="absolute inset-0 flex flex-col items-center justify-center p-5 text-center gap-3">
               <button
                 type="button"
                 onClick={onEnableCamera}
-                disabled={modelLoading || cameraState === 'requesting'}
-                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-neutral-950 text-white text-sm font-medium flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                disabled={cameraState === 'requesting'}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-neutral-950 hover:bg-neutral-800 text-white text-sm font-medium flex items-center gap-2 cursor-pointer disabled:opacity-50"
               >
                 <Camera className="w-4 h-4" />
                 <span>
-                  {modelLoading || cameraState === 'requesting'
-                    ? 'Starting...'
+                  {cameraState === 'requesting'
+                    ? 'Requesting...'
                     : 'Allow Camera'}
                 </span>
               </button>
-              {cameraError && (
-                <span className="text-xs text-rose-600">{cameraError}</span>
+              {statusMessage && (
+                <p
+                  role="status"
+                  className={`text-xs max-w-xs leading-relaxed ${
+                    cameraState === 'denied' || cameraState === 'error'
+                      ? 'text-rose-600'
+                      : 'text-neutral-600'
+                  }`}
+                >
+                  {statusMessage}
+                </p>
               )}
             </div>
           )}
 
           {cameraState === 'granted' && (
-            <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-lg bg-white/95 border border-neutral-200 text-xs font-medium text-neutral-800">
-              {chargeProgress > 0
-                ? `${Math.round(chargeProgress * 100)}%`
-                : 'Palm Grab'}
-            </div>
+            <>
+              <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-lg bg-white/95 border border-neutral-200 text-xs font-medium text-neutral-800">
+                {modelLoading
+                  ? 'Loading AI...'
+                  : chargeProgress > 0
+                    ? `${gestureHint} · ${Math.round(chargeProgress * 100)}%`
+                    : statusMessage || gestureHint}
+              </div>
+
+              <button
+                type="button"
+                onClick={onFlipCamera}
+                aria-label={
+                  facingMode === 'user'
+                    ? 'Switch to rear camera'
+                    : 'Switch to front camera'
+                }
+                title={facingMode === 'user' ? 'Front camera' : 'Rear camera'}
+                className="absolute top-3 right-3 min-h-[40px] px-2.5 rounded-xl bg-white/95 hover:bg-white border border-neutral-200 text-xs font-medium text-neutral-800 flex items-center gap-1.5 cursor-pointer"
+              >
+                <SwitchCamera className="w-4 h-4" />
+                <span>{facingMode === 'user' ? 'Front' : 'Rear'}</span>
+              </button>
+            </>
           )}
         </div>
 
@@ -130,7 +202,7 @@ export function SenderView({
             }`}
           >
             <Monitor className="w-4 h-4" />
-            <span>{screenActive ? 'Screen On' : 'Share Screen'}</span>
+            <span>{screenActive ? 'Stop Share' : 'Share Screen'}</span>
           </button>
 
           <button
@@ -143,15 +215,33 @@ export function SenderView({
           </button>
         </div>
 
-        {lastSent && (
+        {screenMessage && (
+          <p role="status" className="text-xs text-neutral-600 px-1 leading-relaxed">
+            {screenMessage}
+          </p>
+        )}
+
+        {(lastSent || sendStatus) && (
           <div className="rounded-2xl border border-neutral-200 p-3 flex items-center gap-3">
-            <img
-              src={lastSent.dataUrl}
-              alt="Captured screenshot"
-              className="w-16 h-12 object-cover rounded-lg border border-neutral-200 shrink-0"
-            />
-            <div className="text-xs text-neutral-600 font-mono">
-              {lastSent.width}×{lastSent.height}
+            {lastSent && (
+              <img
+                src={lastSent.dataUrl}
+                alt="Captured screenshot"
+                className="w-16 h-12 object-cover rounded-lg border border-neutral-200 shrink-0"
+              />
+            )}
+            <div className="min-w-0 flex-1">
+              {sendStatus && (
+                <div className="flex items-center gap-1.5 text-xs font-medium text-neutral-900">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span className="truncate">{sendStatus}</span>
+                </div>
+              )}
+              {lastSent && (
+                <div className="text-xs text-neutral-500 font-mono mt-0.5">
+                  {lastSent.width}×{lastSent.height}
+                </div>
+              )}
             </div>
           </div>
         )}

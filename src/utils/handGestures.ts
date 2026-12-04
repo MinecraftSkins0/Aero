@@ -3,6 +3,7 @@ import type { GestureType } from '../types/airgrab';
 
 export interface HandAnalysis {
   gesture: GestureType;
+  openness: number; // 0 = tight closed fist, 1 = wide open palm
   palmCenter: { x: number; y: number };
   palmRadius: number;
 }
@@ -15,6 +16,7 @@ function dist2D(a: NormalizedLandmark, b: NormalizedLandmark): number {
  * Scale-invariant 21-landmark classifier for:
  * - GRAB (Closed Fist: all 4 fingers curled, 0 extended, thumb not flared)
  * - RELEASE (Open Palm: all 4 fingers extended + spread, thumb extended)
+ * - openness (0..1 continuous score for smooth fist-to-open transitions)
  */
 export function analyzeHandGesture(landmarks: NormalizedLandmark[]): HandAnalysis {
   const wrist = landmarks[0];
@@ -48,11 +50,14 @@ export function analyzeHandGesture(landmarks: NormalizedLandmark[]): HandAnalysi
 
   let curledCount = 0;
   let extendedCount = 0;
+  let ratioSum = 0;
 
   for (const f of fingers) {
     const tipToWrist = dist2D(f.tip, wrist);
     const pipToWrist = dist2D(f.pip, wrist);
     const tipToPalm = Math.hypot(f.tip.x - palmCenter.x, f.tip.y - palmCenter.y);
+
+    ratioSum += tipToPalm / palmScale;
 
     if (tipToWrist < pipToWrist * 1.12 || tipToPalm < palmScale * 0.78) {
       curledCount += 1;
@@ -61,6 +66,9 @@ export function analyzeHandGesture(landmarks: NormalizedLandmark[]): HandAnalysi
       extendedCount += 1;
     }
   }
+
+  const avgTipRatio = ratioSum / fingers.length;
+  const openness = Math.max(0, Math.min(1, (avgTipRatio - 0.58) / (1.32 - 0.58)));
 
   const thumbToPinkyMcp = dist2D(thumbTip, pinkyMcp);
   const thumbToIndexMcp = dist2D(thumbTip, indexMcp);
@@ -83,6 +91,7 @@ export function analyzeHandGesture(landmarks: NormalizedLandmark[]): HandAnalysi
 
   return {
     gesture,
+    openness,
     palmCenter,
     palmRadius: palmScale,
   };

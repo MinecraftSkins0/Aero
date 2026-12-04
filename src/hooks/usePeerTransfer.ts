@@ -363,6 +363,24 @@ export function usePeerTransfer({
   }, [role, connectionState, sendSignal]);
 
   useEffect(() => {
+    const handleVisibility = () => {
+      if (!document.hidden && peerRef.current && !peerRef.current.destroyed) {
+        if (peerRef.current.disconnected) {
+          try {
+            peerRef.current.reconnect();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;

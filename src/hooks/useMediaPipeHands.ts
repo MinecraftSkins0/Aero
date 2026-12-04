@@ -3,15 +3,19 @@ import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import { analyzeHandGesture } from '../utils/handGestures';
 import type { CameraPermissionState, DeviceRole, GestureType } from '../types/airgrab';
 
+export type CameraFacingMode = 'user' | 'environment';
+
 const MEDIAPIPE_WASM_URL =
   'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm';
 const HAND_LANDMARKER_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-const HOLD_DURATION_MS = 300;
-const GRACE_MS = 90;
-const TRIGGER_COOLDOWN_MS = 850;
-const RELEASE_RESET_MS = 140;
+const DETECT_SQUARE_SIZE = 480;
+
+const ARM_HOLD_MS = 140;
+const ARM_WINDOW_MS = 3200;
+const TARGET_SETTLE_MS = 140;
+const TRIGGER_COOLDOWN_MS = 900;
 
 interface UseMediaPipeHandsOptions {
   role: DeviceRole;
@@ -22,12 +26,18 @@ interface UseMediaPipeHandsOptions {
 
 export interface MediaPipeHandsState {
   setVideoElement: (el: HTMLVideoElement | null) => void;
+  getCameraVideoElement: () => HTMLVideoElement | null;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   permissionState: CameraPermissionState;
   modelLoading: boolean;
-  errorMessage: string | null;
+  statusMessage: string | null;
+  backgroundNotice: string | null;
+  gestureHint: string;
+  facingMode: CameraFacingMode;
+  isMirrored: boolean;
   chargeProgress: number;
-  enableCamera: () => Promise<void>;
+  enableCamera: (requestedFacing?: CameraFacingMode) => Promise<void>;
+  flipCamera: () => Promise<void>;
   disableCamera: () => void;
 }
 
@@ -39,16 +49,21 @@ export function useMediaPipeHands({
 }: UseMediaPipeHandsOptions): MediaPipeHandsState {
   const internalVideoRef = useRef<HTMLVideoElement | null>(null);
   const displayVideoElRef = useRef<HTMLVideoElement | null>(null);
+  const detectCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const landmarkerRef = useRef<HandLandmarker | null>(null);
   const rafRef = useRef<number | null>(null);
   const bgIntervalRef = useRef<number | null>(null);
+  const resumeTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const initializingRef = useRef(false);
 
   const roleRef = useRef(role);
   const activeRef = useRef(active);
+  const facingModeRef = useRef<CameraFacingMode>('user');
+  const isMirroredRef = useRef(true);
+  const wasBackgroundedRef = useRef(false);
   const onGrabRef = useRef(onGrab);
   const onReleaseRef = useRef(onRelease);
 
@@ -68,24 +83,27 @@ export function useMediaPipeHands({
   const [permissionState, setPermissionState] =
     useState<CameraPermissionState>('idle');
   const [modelLoading, setModelLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [backgroundNotice, setBackgroundNotice] = useState<string | null>(null);
+  const [gestureHint, setGestureHint] = useState<string>('Open Palm → Fist');
+  const [facingMode, setFacingMode] = useState<CameraFacingMode>('user');
+  const [isMirrored, setIsMirrored] = useState(true);
   const [chargeProgress, setChargeProgress] = useState(0);
 
-  // Debounce & latch refs
-  const holdGestureRef = useRef<GestureType>('NONE');
-  const holdStartRef = useRef<number>(0);
-  const lastSeenTargetAtRef = useRef<number>(0);
-  const latchedRef = useRef<boolean>(false);
-  const neutralSinceRef = useRef<number>(0);
-  const lastTriggerAtRef = useRef<number>(0);
+  const armPoseStartRef = useRef<number>(0);
+  const armedAtRef = useRef<number>(0);
+  const endPoseStartRef = useRef<number>(0);
+  const latchedUntilRef = useRef<number>(0);
+  const lastTriggerPoseRef = useRef<GestureType>('NONE');
   const lastVideoTimeRef = useRef<number>(-1);
   const lastReportedProgressRef = useRef<number>(0);
+  const lastHintRef = useRef<string>('Open Palm → Fist');
 
   const updateChargeProgress = useCallback((next: number) => {
     const clamped = Math.max(0, Math.min(1, next));
     if (
-      clamped === 0 && lastReportedProgressRef.current !== 0 ||
-      Math.abs(clamped - lastReportedProgressRef.current) >= 0.05 ||
+      (clamped === 0 && lastReportedProgressRef.current !== 0) ||
+      Math.abs(clamped - lastReportedProgressRef.current) >= 0.04 ||
       clamped === 1
     ) {
       lastReportedProgressRef.current = clamped;
@@ -95,12 +113,40 @@ export function useMediaPipeHands({
     }
   }, []);
 
+  const updateHint = useCallback((hint: string) => {
+    if (lastHintRef.current !== hint) {
+      lastHintRef.current = hint;
+      if (mountedRef.current) {
+        setGestureHint(hint);
+      }
+    }
+  }, []);
+
+  const resetGestureMachine = useCallback(() => {
+    armPoseStartRef.current = 0;
+    armedAtRef.current = 0;
+    endPoseStartRef.current = 0;
+    lastTriggerPoseRef.current = 'NONE';
+    updateChargeProgress(0);
+    updateHint(
+      roleRef.current === 'sender' ? 'Open Palm → Fist' : 'Fist → Open Palm'
+    );
+  }, [updateChargeProgress, updateHint]);
+
+  useEffect(() => {
+    resetGestureMachine();
+  }, [role, resetGestureMachine]);
+
   const setVideoElement = useCallback((el: HTMLVideoElement | null) => {
     displayVideoElRef.current = el;
     if (el && streamRef.current && el.srcObject !== streamRef.current) {
       el.srcObject = streamRef.current;
       void el.play().catch(() => {});
     }
+  }, []);
+
+  const getCameraVideoElement = useCallback((): HTMLVideoElement | null => {
+    return displayVideoElRef.current || internalVideoRef.current;
   }, []);
 
   const ensureModelLoaded = useCallback(async (): Promise<HandLandmarker | null> => {
@@ -139,8 +185,10 @@ export function useMediaPipeHands({
       return landmarker;
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMessage(
-          err instanceof Error ? err.message : 'Model load failed.'
+        setStatusMessage(
+          err instanceof Error
+            ? `Hand tracking model failed to load: ${err.message}`
+            : 'Hand tracking model failed to load.'
         );
       }
       return null;
@@ -160,8 +208,7 @@ export function useMediaPipeHands({
     }
   }, []);
 
-  const disableCamera = useCallback(() => {
-    stopLoops();
+  const stopActiveStream = useCallback(() => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -172,17 +219,23 @@ export function useMediaPipeHands({
     if (displayVideoElRef.current) {
       displayVideoElRef.current.srcObject = null;
     }
+  }, []);
+
+  const disableCamera = useCallback(() => {
+    stopLoops();
+    stopActiveStream();
     if (canvasRef.current) {
       const ctx = canvasRef.current.getContext('2d');
       ctx?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
     }
-    holdGestureRef.current = 'NONE';
-    latchedRef.current = false;
-    updateChargeProgress(0);
+    lastVideoTimeRef.current = -1;
+    resetGestureMachine();
     if (mountedRef.current) {
       setPermissionState('idle');
+      setStatusMessage(null);
+      setBackgroundNotice(null);
     }
-  }, [stopLoops, updateChargeProgress]);
+  }, [resetGestureMachine, stopActiveStream, stopLoops]);
 
   const processFrame = useCallback(
     (drawOverlay: boolean) => {
@@ -193,11 +246,10 @@ export function useMediaPipeHands({
       const landmarker = landmarkerRef.current;
 
       if (!sourceVideo || !streamRef.current || !landmarker) return;
-      if (
-        sourceVideo.readyState < 2 ||
-        sourceVideo.videoWidth <= 0 ||
-        sourceVideo.videoHeight <= 0
-      ) {
+
+      const vw = sourceVideo.videoWidth;
+      const vh = sourceVideo.videoHeight;
+      if (sourceVideo.readyState < 2 || vw <= 0 || vh <= 0) {
         return;
       }
 
@@ -205,9 +257,30 @@ export function useMediaPipeHands({
       if (sourceVideo.currentTime === lastVideoTimeRef.current) return;
       lastVideoTimeRef.current = sourceVideo.currentTime;
 
+      if (!detectCanvasRef.current) {
+        const dc = document.createElement('canvas');
+        dc.width = DETECT_SQUARE_SIZE;
+        dc.height = DETECT_SQUARE_SIZE;
+        detectCanvasRef.current = dc;
+      }
+      const detectCanvas = detectCanvasRef.current;
+      const dctx = detectCanvas.getContext('2d', { willReadFrequently: false });
+      if (!dctx) return;
+
+      const sq = DETECT_SQUARE_SIZE;
+      const fitScale = sq / Math.max(vw, vh);
+      const scaledW = vw * fitScale;
+      const scaledH = vh * fitScale;
+      const padX = (sq - scaledW) / 2;
+      const padY = (sq - scaledH) / 2;
+
+      dctx.fillStyle = '#000000';
+      dctx.fillRect(0, 0, sq, sq);
+      dctx.drawImage(sourceVideo, padX, padY, scaledW, scaledH);
+
       let result;
       try {
-        result = landmarker.detectForVideo(sourceVideo, nowMs);
+        result = landmarker.detectForVideo(detectCanvas, nowMs);
       } catch {
         return;
       }
@@ -232,72 +305,93 @@ export function useMediaPipeHands({
         const analysis = analyzeHandGesture(landmarks);
 
         const currentRole = roleRef.current;
-        const targetGesture: GestureType =
-          currentRole === 'sender'
-            ? analysis.gesture === 'GRAB'
-              ? 'GRAB'
-              : 'NONE'
-            : analysis.gesture === 'RELEASE'
-              ? 'RELEASE'
-              : 'NONE';
+        const startPose: GestureType =
+          currentRole === 'sender' ? 'RELEASE' : 'GRAB';
+        const endPose: GestureType =
+          currentRole === 'sender' ? 'GRAB' : 'RELEASE';
 
-        // Latch recovery: require neutral pose for RELEASE_RESET_MS + cooldown before next trigger
-        if (latchedRef.current) {
-          if (targetGesture === 'NONE') {
-            if (neutralSinceRef.current === 0) {
-              neutralSinceRef.current = nowMs;
-            }
-            if (
-              nowMs - neutralSinceRef.current >= RELEASE_RESET_MS &&
-              nowMs - lastTriggerAtRef.current >= TRIGGER_COOLDOWN_MS
-            ) {
-              latchedRef.current = false;
-              neutralSinceRef.current = 0;
-            }
-          } else {
-            neutralSinceRef.current = 0;
+        let visualProgress = 0;
+
+        if (lastTriggerPoseRef.current !== 'NONE') {
+          if (
+            nowMs >= latchedUntilRef.current &&
+            analysis.gesture !== lastTriggerPoseRef.current
+          ) {
+            lastTriggerPoseRef.current = 'NONE';
           }
         }
 
-        let currentProgress = 0;
-
-        if (!latchedRef.current && targetGesture !== 'NONE') {
-          if (holdGestureRef.current !== targetGesture) {
-            holdGestureRef.current = targetGesture;
-            holdStartRef.current = nowMs;
+        if (lastTriggerPoseRef.current === 'NONE') {
+          if (analysis.gesture === startPose) {
+            endPoseStartRef.current = 0;
+            if (armPoseStartRef.current === 0) {
+              armPoseStartRef.current = nowMs;
+            }
+            if (nowMs - armPoseStartRef.current >= ARM_HOLD_MS) {
+              armedAtRef.current = nowMs;
+              updateHint(
+                currentRole === 'sender'
+                  ? 'Close fist to grab'
+                  : 'Open palm to reveal'
+              );
+            }
+          } else {
+            armPoseStartRef.current = 0;
           }
-          lastSeenTargetAtRef.current = nowMs;
-          const elapsed = nowMs - holdStartRef.current;
-          currentProgress = Math.min(1, elapsed / HOLD_DURATION_MS);
-          updateChargeProgress(currentProgress);
 
-          if (elapsed >= HOLD_DURATION_MS) {
-            lastTriggerAtRef.current = nowMs;
-            latchedRef.current = true;
-            neutralSinceRef.current = 0;
-            holdGestureRef.current = 'NONE';
+          if (armedAtRef.current > 0) {
+            if (nowMs - armedAtRef.current > ARM_WINDOW_MS) {
+              armedAtRef.current = 0;
+              endPoseStartRef.current = 0;
+              updateChargeProgress(0);
+              updateHint(
+                currentRole === 'sender' ? 'Open Palm → Fist' : 'Fist → Open Palm'
+              );
+            } else {
+              const transitionRatio =
+                currentRole === 'sender'
+                  ? Math.max(0.15, 1 - analysis.openness)
+                  : Math.max(0.15, analysis.openness);
+              visualProgress = transitionRatio;
+              updateChargeProgress(transitionRatio);
+
+              if (analysis.gesture === endPose) {
+                if (endPoseStartRef.current === 0) {
+                  endPoseStartRef.current = nowMs;
+                }
+                if (nowMs - endPoseStartRef.current >= TARGET_SETTLE_MS) {
+                  armedAtRef.current = 0;
+                  armPoseStartRef.current = 0;
+                  endPoseStartRef.current = 0;
+                  lastTriggerPoseRef.current = endPose;
+                  latchedUntilRef.current = nowMs + TRIGGER_COOLDOWN_MS;
+                  visualProgress = 1;
+                  updateChargeProgress(0);
+
+                  if (currentRole === 'sender') {
+                    updateHint('Captured & sent');
+                    onGrabRef.current();
+                  } else {
+                    updateHint('Revealed');
+                    onReleaseRef.current();
+                  }
+                }
+              } else {
+                endPoseStartRef.current = 0;
+              }
+            }
+          } else {
             updateChargeProgress(0);
-            if (targetGesture === 'GRAB') {
-              onGrabRef.current();
-            } else if (targetGesture === 'RELEASE') {
-              onReleaseRef.current();
+            if (analysis.gesture !== startPose) {
+              updateHint(
+                currentRole === 'sender' ? 'Open Palm → Fist' : 'Fist → Open Palm'
+              );
             }
           }
-        } else if (
-          holdGestureRef.current !== 'NONE' &&
-          nowMs - lastSeenTargetAtRef.current < GRACE_MS
-        ) {
-          // Preserve partial hold across a brief 1-frame flicker
-          const elapsed = nowMs - holdStartRef.current;
-          currentProgress = Math.min(1, elapsed / HOLD_DURATION_MS);
-          updateChargeProgress(currentProgress);
-        } else {
-          holdGestureRef.current = 'NONE';
-          updateChargeProgress(0);
         }
 
         if (ctx && canvas) {
-          const videoAspect = sourceVideo.videoWidth / sourceVideo.videoHeight;
+          const videoAspect = vw / vh;
           const canvasAspect = canvas.width / canvas.height;
           let drawW = canvas.width;
           let drawH = canvas.height;
@@ -312,15 +406,22 @@ export function useMediaPipeHands({
             offsetY = (canvas.height - drawH) / 2;
           }
 
-          const toCanvasPt = (normX: number, normY: number) => ({
-            x: offsetX + (1 - normX) * drawW,
-            y: offsetY + normY * drawH,
-          });
+          const mirrored = isMirroredRef.current;
+          const toCanvasPt = (sqNormX: number, sqNormY: number) => {
+            const videoNormX = (sqNormX * sq - padX) / scaledW;
+            const videoNormY = (sqNormY * sq - padY) / scaledH;
+            return {
+              x: offsetX + (mirrored ? 1 - videoNormX : videoNormX) * drawW,
+              y: offsetY + videoNormY * drawH,
+            };
+          };
+
+          const isArmed = armedAtRef.current > 0;
 
           ctx.save();
           ctx.lineCap = 'round';
           ctx.lineJoin = 'round';
-          ctx.strokeStyle = targetGesture !== 'NONE' ? '#2563EB' : '#0F172A';
+          ctx.strokeStyle = isArmed ? '#2563EB' : '#0F172A';
           ctx.lineWidth = Math.max(2, canvas.width * 0.005);
 
           for (const conn of HandLandmarker.HAND_CONNECTIONS) {
@@ -347,12 +448,12 @@ export function useMediaPipeHands({
             );
             ctx.fillStyle = '#FFFFFF';
             ctx.fill();
-            ctx.strokeStyle = '#0F172A';
+            ctx.strokeStyle = isArmed ? '#2563EB' : '#0F172A';
             ctx.lineWidth = 1.5;
             ctx.stroke();
           });
 
-          if (currentProgress > 0) {
+          if (isArmed && visualProgress > 0) {
             const palmPt = toCanvasPt(
               analysis.palmCenter.x,
               analysis.palmCenter.y
@@ -367,7 +468,7 @@ export function useMediaPipeHands({
               palmPt.y,
               ringRadius,
               -Math.PI / 2,
-              -Math.PI / 2 + currentProgress * Math.PI * 2
+              -Math.PI / 2 + visualProgress * Math.PI * 2
             );
             ctx.strokeStyle = '#2563EB';
             ctx.lineWidth = Math.max(4, canvas.width * 0.012);
@@ -377,16 +478,18 @@ export function useMediaPipeHands({
           ctx.restore();
         }
       } else {
-        if (
-          holdGestureRef.current !== 'NONE' &&
-          nowMs - lastSeenTargetAtRef.current >= GRACE_MS
-        ) {
-          holdGestureRef.current = 'NONE';
+        armPoseStartRef.current = 0;
+        endPoseStartRef.current = 0;
+        if (armedAtRef.current > 0 && nowMs - armedAtRef.current > ARM_WINDOW_MS) {
+          armedAtRef.current = 0;
           updateChargeProgress(0);
+          updateHint(
+            roleRef.current === 'sender' ? 'Open Palm → Fist' : 'Fist → Open Palm'
+          );
         }
       }
     },
-    [updateChargeProgress]
+    [updateChargeProgress, updateHint]
   );
 
   const startDetectionLoop = useCallback(() => {
@@ -407,112 +510,277 @@ export function useMediaPipeHands({
     }, 90);
   }, [processFrame, stopLoops]);
 
-  const enableCamera = useCallback(async () => {
-    if (initializingRef.current || streamRef.current) return;
-    initializingRef.current = true;
+  const enableCamera = useCallback(
+    async (requestedFacing?: CameraFacingMode) => {
+      if (initializingRef.current) return;
 
-    if (mountedRef.current) setErrorMessage(null);
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      !navigator.mediaDevices.getUserMedia
-    ) {
-      if (mountedRef.current) {
+      const targetMode = requestedFacing ?? facingModeRef.current;
+
+      if (streamRef.current && !requestedFacing) {
+        const hasLiveTrack = streamRef.current
+          .getVideoTracks()
+          .some((t) => t.readyState === 'live');
+        if (hasLiveTrack) {
+          if (displayVideoElRef.current) {
+            displayVideoElRef.current.srcObject = streamRef.current;
+            await displayVideoElRef.current.play().catch(() => {});
+          }
+          setPermissionState('granted');
+          return;
+        }
+        stopActiveStream();
+      }
+
+      if (typeof window !== 'undefined' && !window.isSecureContext) {
         setPermissionState('unavailable');
-        setErrorMessage('Camera unavailable.');
-      }
-      initializingRef.current = false;
-      return;
-    }
-
-    if (mountedRef.current) setPermissionState('requesting');
-
-    try {
-      const [stream, landmarker] = await Promise.all([
-        navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: 'user',
-            width: { ideal: 640 },
-            height: { ideal: 480 },
-          },
-          audio: false,
-        }),
-        ensureModelLoaded(),
-      ]);
-
-      if (!mountedRef.current) {
-        stream.getTracks().forEach((t) => t.stop());
-        initializingRef.current = false;
-        return;
-      }
-
-      streamRef.current = stream;
-
-      // Always keep a persistent internal video element playing so upfront camera grants work seamlessly across view transitions
-      if (!internalVideoRef.current) {
-        const v = document.createElement('video');
-        v.playsInline = true;
-        v.muted = true;
-        v.autoplay = true;
-        internalVideoRef.current = v;
-      }
-      internalVideoRef.current.srcObject = stream;
-      await internalVideoRef.current.play().catch(() => {});
-
-      if (displayVideoElRef.current) {
-        displayVideoElRef.current.srcObject = stream;
-        await displayVideoElRef.current.play().catch(() => {});
-      }
-
-      if (!landmarker) {
-        setPermissionState('error');
-        initializingRef.current = false;
-        return;
-      }
-
-      setPermissionState('granted');
-      startDetectionLoop();
-    } catch (err) {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-      }
-      if (mountedRef.current) {
-        const name = err instanceof DOMException ? err.name : '';
-        setPermissionState(name === 'NotAllowedError' ? 'denied' : 'error');
-        setErrorMessage(
-          name === 'NotAllowedError' ? 'Camera denied.' : 'Camera error.'
+        setStatusMessage(
+          'Camera access requires a secure HTTPS connection or localhost.'
         );
+        return;
       }
-    } finally {
-      initializingRef.current = false;
-    }
-  }, [ensureModelLoaded, startDetectionLoop]);
+
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== 'function'
+      ) {
+        setPermissionState('unavailable');
+        setStatusMessage(
+          'Camera API is not supported in this browser or WebView.'
+        );
+        return;
+      }
+
+      initializingRef.current = true;
+      if (requestedFacing) {
+        stopLoops();
+        stopActiveStream();
+        lastVideoTimeRef.current = -1;
+      }
+      setPermissionState('requesting');
+      setStatusMessage('Waiting for camera permission...');
+      setBackgroundNotice(null);
+
+      try {
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: targetMode },
+          });
+        } catch (constraintErr) {
+          const cname =
+            constraintErr instanceof DOMException ? constraintErr.name : '';
+          if (cname === 'OverconstrainedError' || cname === 'NotFoundError') {
+            stream = await navigator.mediaDevices.getUserMedia({ video: true });
+          } else {
+            throw constraintErr;
+          }
+        }
+
+        if (!mountedRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
+        streamRef.current = stream;
+
+        const videoTrack = stream.getVideoTracks()[0];
+        const settings = videoTrack?.getSettings?.();
+        const resolvedFacing =
+          settings?.facingMode === 'environment' || settings?.facingMode === 'user'
+            ? settings.facingMode
+            : targetMode;
+        const mirrored = resolvedFacing === 'user';
+
+        facingModeRef.current = resolvedFacing;
+        isMirroredRef.current = mirrored;
+        setFacingMode(resolvedFacing);
+        setIsMirrored(mirrored);
+
+        if (videoTrack) {
+          videoTrack.addEventListener('mute', () => {
+            if (mountedRef.current && streamRef.current === stream) {
+              setBackgroundNotice(
+                'Camera paused while app is in background or another app is using it.'
+              );
+            }
+          });
+          videoTrack.addEventListener('unmute', () => {
+            if (mountedRef.current && streamRef.current === stream) {
+              setBackgroundNotice('Camera tracking resumed.');
+              if (resumeTimerRef.current) window.clearTimeout(resumeTimerRef.current);
+              resumeTimerRef.current = window.setTimeout(() => {
+                if (mountedRef.current) setBackgroundNotice(null);
+              }, 2400);
+            }
+          });
+          videoTrack.addEventListener('ended', () => {
+            if (mountedRef.current && streamRef.current === stream) {
+              setPermissionState('idle');
+              setStatusMessage(
+                'Camera paused by system. Tap Allow Camera to resume.'
+              );
+            }
+          });
+        }
+
+        if (!internalVideoRef.current) {
+          const v = document.createElement('video');
+          v.playsInline = true;
+          v.muted = true;
+          v.autoplay = true;
+          internalVideoRef.current = v;
+        }
+        internalVideoRef.current.srcObject = stream;
+        await internalVideoRef.current.play().catch(() => {});
+
+        if (displayVideoElRef.current) {
+          displayVideoElRef.current.srcObject = stream;
+          await displayVideoElRef.current.play().catch(() => {});
+        }
+
+        setPermissionState('granted');
+        setStatusMessage(
+          landmarkerRef.current ? null : 'Loading hand tracking...'
+        );
+
+        const landmarker = await ensureModelLoaded();
+        if (!mountedRef.current) return;
+
+        if (!landmarker) {
+          setStatusMessage(
+            'Camera active, but hand tracking failed to initialize. Manual controls still work.'
+          );
+          return;
+        }
+
+        setStatusMessage(null);
+        startDetectionLoop();
+      } catch (err) {
+        stopActiveStream();
+        if (!mountedRef.current) return;
+
+        const name = err instanceof DOMException ? err.name : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          let permDetail =
+            'Camera permission blocked. Enable Camera in browser/site settings, then tap Allow Camera.';
+          if (window.self !== window.top) {
+            permDetail =
+              'Camera blocked by browser or embedded preview settings. Allow camera in site permissions or open in a standalone tab, then retry.';
+          } else if (navigator.permissions?.query) {
+            try {
+              const status = await navigator.permissions.query({
+                name: 'camera' as PermissionName,
+              });
+              if (status.state === 'prompt') {
+                permDetail =
+                  'Permission prompt was dismissed. Tap Allow Camera to try again.';
+              }
+            } catch {
+              // ignore permissions API quirks
+            }
+          }
+          setPermissionState('denied');
+          setStatusMessage(permDetail);
+        } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+          setPermissionState('unavailable');
+          setStatusMessage('No camera found on this device.');
+        } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+          setPermissionState('error');
+          setStatusMessage(
+            'Camera is currently used by another app. Close it and tap Allow Camera.'
+          );
+        } else {
+          setPermissionState('error');
+          setStatusMessage(
+            err instanceof Error
+              ? `Could not start camera: ${err.message}`
+              : 'Could not start camera.'
+          );
+        }
+      } finally {
+        initializingRef.current = false;
+      }
+    },
+    [ensureModelLoaded, startDetectionLoop, stopActiveStream, stopLoops]
+  );
+
+  const flipCamera = useCallback(async () => {
+    const nextMode: CameraFacingMode =
+      facingModeRef.current === 'user' ? 'environment' : 'user';
+    facingModeRef.current = nextMode;
+    setFacingMode(nextMode);
+    await enableCamera(nextMode);
+  }, [enableCamera]);
+
+  // Clear background pause/resume tracking on visibilitychange
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (!activeRef.current || !streamRef.current) return;
+
+      if (document.hidden) {
+        wasBackgroundedRef.current = true;
+        setBackgroundNotice(
+          'Backgrounded — camera tracking paused by browser/OS while pairing stays active.'
+        );
+      } else if (wasBackgroundedRef.current) {
+        wasBackgroundedRef.current = false;
+        const tracks = streamRef.current.getVideoTracks();
+        const hasLive = tracks.some((t) => t.readyState === 'live');
+        if (hasLive) {
+          if (displayVideoElRef.current?.paused) {
+            void displayVideoElRef.current.play().catch(() => {});
+          }
+          if (internalVideoRef.current?.paused) {
+            void internalVideoRef.current.play().catch(() => {});
+          }
+          setBackgroundNotice('Camera & gesture tracking resumed.');
+          if (resumeTimerRef.current) window.clearTimeout(resumeTimerRef.current);
+          resumeTimerRef.current = window.setTimeout(() => {
+            if (mountedRef.current) setBackgroundNotice(null);
+          }, 2600);
+        } else {
+          // OS terminated camera stream in background; try seamless re-acquire
+          setBackgroundNotice('Resuming camera after background...');
+          void enableCamera(facingModeRef.current);
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [enableCamera]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (resumeTimerRef.current) window.clearTimeout(resumeTimerRef.current);
       stopLoops();
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-      }
+      stopActiveStream();
       if (landmarkerRef.current) {
         landmarkerRef.current.close();
         landmarkerRef.current = null;
       }
     };
-  }, [stopLoops]);
+  }, [stopActiveStream, stopLoops]);
 
   return {
     setVideoElement,
+    getCameraVideoElement,
     canvasRef,
     permissionState,
     modelLoading,
-    errorMessage,
+    statusMessage,
+    backgroundNotice,
+    gestureHint,
+    facingMode,
+    isMirrored,
     chargeProgress,
     enableCamera,
+    flipCamera,
     disableCamera,
   };
 }
