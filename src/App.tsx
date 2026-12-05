@@ -91,22 +91,6 @@ function saveStoredScreenshots(key: string, items: CapturedScreenshot[]): void {
 }
 
 
-// AEROSNAP_ROOT_BUBBLE_WIRED
-function AeroSnapGlobalBubbleMount({ onCapture }: { onCapture: () => void | Promise<void> }) {
-  return (
-    <FloatingBubbleOverlay
-      visible={true}
-      statusText="Palm Ready"
-      gestureActive={true}
-      onCaptureAndSend={onCapture}
-      onOpenApp={() => {
-        try {
-          window.focus?.();
-        } catch {}
-      }}
-    />
-  );
-}
 
 export default function App() {
   React.useEffect(() => {
@@ -116,7 +100,7 @@ export default function App() {
     return unsub;
   }, []);
 
-  const [screen, setScreen] = useState<ActiveScreen>(loadStoredScreen);
+const [screen, setScreen] = useState<ActiveScreen>(loadStoredScreen);
   const returnScreenRef = useRef<'home' | 'sender' | 'receiver'>(
     screen === 'sender' || screen === 'receiver' ? screen : 'home'
   );
@@ -1005,8 +989,11 @@ export default function App() {
         onRequestOverlayPermission={() => void handleRequestOverlayPermission()}
         onCloseOverlay={() => setOverlayEnabled(false)}
       />
-          <AeroSnapGlobalBubbleMount
-        onCapture={() => {
+      <FloatingBubbleOverlay
+        visible={true}
+        statusText="Palm Ready"
+        gestureActive={true}
+        onCaptureAndSend={() => {
           window.dispatchEvent(new CustomEvent("aerosnap:trigger-capture"));
         }}
       />
