@@ -29,11 +29,13 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Build web app and sync Capacitor
-        run: |
+      run: |
         npm run build
-        if [ -x ./node_modules/.bin/cap ]; then ./node_modules/.bin/cap sync android; else npx --yes @capacitor/cli sync android; fi
-        # build-fix-3
-
+        if [ -x ./node_modules/.bin/cap ]; then
+          ./node_modules/.bin/cap sync android
+        else
+          npx --yes @capacitor/cli sync android
+        fi
       - name: Grant execute permission for gradlew
         run: chmod +x android/gradlew
 
