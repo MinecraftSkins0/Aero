@@ -1,110 +1,156 @@
-export interface AeroNativeBridge {
-  startOverlay?: (status?: string) => void;
-  stopOverlay?: () => void;
-  updateBubbleStatus?: (status: string) => void;
-  requestScreenCapture?: () => Promise<boolean> | boolean | void;
-  captureScreenFrame?: () => Promise<string | null> | string | null;
-  isScreenCaptureActive?: () => boolean;
-}
+export type NativeGrabCallback = () => void;
 
-declare global {
-  interface Window {
-    AeroNative?: AeroNativeBridge;
-    Capacitor?: {
-      isNativePlatform?: () => boolean;
-      getPlatform?: () => string;
-    };
+export function isCapacitorNative(): boolean {
+  try {
+    const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+    if (cap && typeof cap.isNativePlatform === "function") {
+      return Boolean(cap.isNativePlatform());
+    }
+    return Boolean((window as unknown as { AeroNative?: unknown }).AeroNative);
+  } catch {
+    return false;
   }
 }
 
-export function isNativeAndroidApp(): boolean {
-  if (typeof window === "undefined") return false;
-  if (window.AeroNative) return true;
-  if (window.Capacitor?.isNativePlatform?.()) return true;
-  return window.Capacitor?.getPlatform?.() === "android";
+export async function checkOverlaySupport(): Promise<boolean> {
+  try {
+    const nativeObj = (window as unknown as {
+      AeroNative?: { canDrawOverlays?: () => boolean | Promise<boolean> };
+    }).AeroNative;
+    if (nativeObj && typeof nativeObj.canDrawOverlays === "function") {
+      return Boolean(await nativeObj.canDrawOverlays());
+    }
+    return isCapacitorNative();
+  } catch {
+    return false;
+  }
 }
 
-export function syncNativeOverlay(enabled: boolean, status = "Ready"): void {
-  if (typeof window === "undefined") return;
+export async function syncNativeOverlay(payload?: {
+  visible?: boolean;
+  statusText?: string;
+  gestureActive?: boolean;
+}): Promise<void> {
   try {
-    if (enabled) {
-      window.AeroNative?.startOverlay?.(status);
-      window.AeroNative?.updateBubbleStatus?.(status);
-    } else {
-      window.AeroNative?.stopOverlay?.();
+    const nativeObj = (window as unknown as {
+      AeroNative?: { syncOverlay?: (data?: unknown) => void | Promise<void> };
+    }).AeroNative;
+    if (nativeObj && typeof nativeObj.syncOverlay === "function") {
+      await nativeObj.syncOverlay(payload ?? {});
     }
   } catch {
-    // Fallback in browser preview
+    // Ignore bridge errors on web/non-native runtimes
   }
 }
 
-export function updateNativeBubbleStatus(status: string): void {
-  if (typeof window === "undefined") return;
+export async function hasNativeScreenCapture(): Promise<boolean> {
   try {
-    window.AeroNative?.updateBubbleStatus?.(status);
+    const nativeObj = (window as unknown as {
+      AeroNative?: { hasScreenCapture?: () => boolean | Promise<boolean> };
+    }).AeroNative;
+    if (nativeObj && typeof nativeObj.hasScreenCapture === "function") {
+      return Boolean(await nativeObj.hasScreenCapture());
+    }
+    return false;
   } catch {
-    // Ignore when bridge is not present
+    return false;
   }
 }
 
-export async function triggerNativeOrDisplayCapture(): Promise<string | null> {
-  if (typeof window === "undefined") return null;
+export async function captureNativeScreenFrame(): Promise<string | null> {
   try {
-    if (window.AeroNative?.captureScreenFrame) {
-      const frame = await window.AeroNative.captureScreenFrame();
-      if (frame) return frame;
+    const nativeObj = (window as unknown as {
+      AeroNative?: { captureScreen?: () => string | null | Promise<string | null> };
+    }).AeroNative;
+    if (nativeObj && typeof nativeObj.captureScreen === "function") {
+      const res = await nativeObj.captureScreen();
+      return typeof res === "string" ? res : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function stopNativeScreenCapture(): Promise<void> {
+  try {
+    const nativeObj = (window as unknown as {
+      AeroNative?: { stopScreenCapture?: () => void | Promise<void> };
+    }).AeroNative;
+    if (nativeObj && typeof nativeObj.stopScreenCapture === "function") {
+      await nativeObj.stopScreenCapture();
     }
   } catch {
-    // Fall through to getDisplayMedia
+    // Ignore errors when stopping capture
   }
-
-  try {
-    const mediaDevices = navigator.mediaDevices as MediaDevices & {
-      getDisplayMedia?: (constraints?: MediaStreamConstraints) => Promise<MediaStream>;
-    };
-    if (mediaDevices?.getDisplayMedia) {
-      const stream = await mediaDevices.getDisplayMedia({ video: true, audio: false });
-      const track = stream.getVideoTracks()[0];
-      if (track) {
-        const video = document.createElement("video");
-        video.srcObject = stream;
-        video.muted = true;
-        await video.play();
-
-        const canvas = document.createElement("canvas");
-        canvas.width = video.videoWidth || 1280;
-        canvas.height = video.videoHeight || 720;
-        const ctx = canvas.getContext("2d");
-        ctx?.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-        stream.getTracks().forEach((t) => t.stop());
-        return canvas.toDataURL("image/jpeg", 0.85);
-      }
-    }
-  } catch {
-    // Handled by caller
-  }
-
-  return null;
 }
 
-export function onNativeGrabTriggered(callback: () => void | Promise<void>): () => void {
-  if (typeof window === "undefined") return () => {};
-
-  const handleCustomEvent = () => {
-    void callback();
-  };
+export function onNativeGrabTriggered(cb: NativeGrabCallback): () => void {
+  const handleCustom = () => cb();
   const handleMessage = (event: MessageEvent) => {
-    if (event.data?.type === "AEROSNAP_NATIVE_GRAB") {
-      void callback();
+    const data = event?.data as { type?: string } | undefined;
+    if (data && data.type === "AEROSNAP_NATIVE_GRAB") {
+      cb();
     }
   };
 
-  window.addEventListener("aerosnap:native-grab", handleCustomEvent);
+  window.addEventListener("aerosnap:native-grab", handleCustom);
   window.addEventListener("message", handleMessage);
 
   return () => {
-    window.removeEventListener("aerosnap:native-grab", handleCustomEvent);
+    window.removeEventListener("aerosnap:native-grab", handleCustom);
     window.removeEventListener("message", handleMessage);
+  };
+}
+
+export function registerAeroNativeBridge(onGrab?: NativeGrabCallback): () => void {
+  const unsub = onGrab ? onNativeGrabTriggered(onGrab) : () => {};
+  const w = window as unknown as {
+    AeroSnapBridgeReady?: boolean;
+    dispatchAeroGrab?: () => void;
+  };
+  w.AeroSnapBridgeReady = true;
+  w.dispatchAeroGrab = () => {
+    window.dispatchEvent(new CustomEvent("aerosnap:native-grab"));
+  };
+  return unsub;
+}
+
+export async function requestNativeOverlayPermission(): Promise<boolean> {
+  try {
+    const nativeObj = (window as unknown as {
+      AeroNative?: { requestOverlayPermission?: () => boolean | Promise<boolean> };
+    }).AeroNative;
+    if (nativeObj && typeof nativeObj.requestOverlayPermission === "function") {
+      return Boolean(await nativeObj.requestOverlayPermission());
+    }
+    return checkOverlaySupport();
+  } catch {
+    return false;
+  }
+}
+
+export async function startNativeScreenCapture(): Promise<boolean> {
+  try {
+    const nativeObj = (window as unknown as {
+      AeroNative?: { startScreenCapture?: () => boolean | Promise<boolean> };
+    }).AeroNative;
+    if (nativeObj && typeof nativeObj.startScreenCapture === "function") {
+      return Boolean(await nativeObj.startScreenCapture());
+    }
+    return isCapacitorNative();
+  } catch {
+    return false;
+  }
+}
+
+export function getBridges() {
+  const w = window as unknown as {
+    Capacitor?: unknown;
+    AeroNative?: unknown;
+  };
+  return {
+    capacitor: w.Capacitor ?? null,
+    aeroNative: w.AeroNative ?? null,
   };
 }
