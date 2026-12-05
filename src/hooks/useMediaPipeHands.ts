@@ -20,6 +20,7 @@ const TRIGGER_COOLDOWN_MS = 900;
 interface UseMediaPipeHandsOptions {
   role: DeviceRole;
   active: boolean;
+  paused?: boolean;
   onGrab: () => void;
   onRelease: () => void;
 }
@@ -33,6 +34,7 @@ export interface MediaPipeHandsState {
   statusMessage: string | null;
   backgroundNotice: string | null;
   gestureHint: string;
+  isGestureArmed: boolean;
   facingMode: CameraFacingMode;
   isMirrored: boolean;
   chargeProgress: number;
@@ -44,6 +46,7 @@ export interface MediaPipeHandsState {
 export function useMediaPipeHands({
   role,
   active,
+  paused = false,
   onGrab,
   onRelease,
 }: UseMediaPipeHandsOptions): MediaPipeHandsState {
@@ -61,6 +64,7 @@ export function useMediaPipeHands({
 
   const roleRef = useRef(role);
   const activeRef = useRef(active);
+  const pausedRef = useRef(paused);
   const facingModeRef = useRef<CameraFacingMode>('user');
   const isMirroredRef = useRef(true);
   const wasBackgroundedRef = useRef(false);
@@ -86,6 +90,7 @@ export function useMediaPipeHands({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [backgroundNotice, setBackgroundNotice] = useState<string | null>(null);
   const [gestureHint, setGestureHint] = useState<string>('Open Palm → Fist');
+  const [isGestureArmed, setIsGestureArmed] = useState(false);
   const [facingMode, setFacingMode] = useState<CameraFacingMode>('user');
   const [isMirrored, setIsMirrored] = useState(true);
   const [chargeProgress, setChargeProgress] = useState(0);
@@ -98,6 +103,7 @@ export function useMediaPipeHands({
   const lastVideoTimeRef = useRef<number>(-1);
   const lastReportedProgressRef = useRef<number>(0);
   const lastHintRef = useRef<string>('Open Palm → Fist');
+  const lastReportedArmedRef = useRef<boolean>(false);
 
   const updateChargeProgress = useCallback((next: number) => {
     const clamped = Math.max(0, Math.min(1, next));
@@ -122,16 +128,35 @@ export function useMediaPipeHands({
     }
   }, []);
 
+  const updateArmedState = useCallback((armed: boolean) => {
+    if (lastReportedArmedRef.current !== armed) {
+      lastReportedArmedRef.current = armed;
+      if (mountedRef.current) {
+        setIsGestureArmed(armed);
+      }
+    }
+  }, []);
+
   const resetGestureMachine = useCallback(() => {
     armPoseStartRef.current = 0;
     armedAtRef.current = 0;
     endPoseStartRef.current = 0;
     lastTriggerPoseRef.current = 'NONE';
     updateChargeProgress(0);
+    updateArmedState(false);
     updateHint(
-      roleRef.current === 'sender' ? 'Open Palm → Fist' : 'Fist → Open Palm'
+      pausedRef.current
+        ? 'Capture paused'
+        : roleRef.current === 'sender'
+          ? 'Open Palm → Fist'
+          : 'Fist → Open Palm'
     );
-  }, [updateChargeProgress, updateHint]);
+  }, [updateArmedState, updateChargeProgress, updateHint]);
+
+  useEffect(() => {
+    pausedRef.current = paused;
+    resetGestureMachine();
+  }, [paused, resetGestureMachine]);
 
   useEffect(() => {
     resetGestureMachine();
@@ -312,80 +337,95 @@ export function useMediaPipeHands({
 
         let visualProgress = 0;
 
-        if (lastTriggerPoseRef.current !== 'NONE') {
-          if (
-            nowMs >= latchedUntilRef.current &&
-            analysis.gesture !== lastTriggerPoseRef.current
-          ) {
-            lastTriggerPoseRef.current = 'NONE';
-          }
-        }
+        const isPaused = pausedRef.current;
 
-        if (lastTriggerPoseRef.current === 'NONE') {
-          if (analysis.gesture === startPose) {
-            endPoseStartRef.current = 0;
-            if (armPoseStartRef.current === 0) {
-              armPoseStartRef.current = nowMs;
+        if (isPaused) {
+          armPoseStartRef.current = 0;
+          armedAtRef.current = 0;
+          endPoseStartRef.current = 0;
+          updateChargeProgress(0);
+          updateArmedState(false);
+          updateHint('Capture paused');
+        } else {
+          if (lastTriggerPoseRef.current !== 'NONE') {
+            if (
+              nowMs >= latchedUntilRef.current &&
+              analysis.gesture !== lastTriggerPoseRef.current
+            ) {
+              lastTriggerPoseRef.current = 'NONE';
             }
-            if (nowMs - armPoseStartRef.current >= ARM_HOLD_MS) {
-              armedAtRef.current = nowMs;
-              updateHint(
-                currentRole === 'sender'
-                  ? 'Close fist to grab'
-                  : 'Open palm to reveal'
-              );
-            }
-          } else {
-            armPoseStartRef.current = 0;
           }
 
-          if (armedAtRef.current > 0) {
-            if (nowMs - armedAtRef.current > ARM_WINDOW_MS) {
-              armedAtRef.current = 0;
+          if (lastTriggerPoseRef.current === 'NONE') {
+            if (analysis.gesture === startPose) {
               endPoseStartRef.current = 0;
-              updateChargeProgress(0);
-              updateHint(
-                currentRole === 'sender' ? 'Open Palm → Fist' : 'Fist → Open Palm'
-              );
-            } else {
-              const transitionRatio =
-                currentRole === 'sender'
-                  ? Math.max(0.15, 1 - analysis.openness)
-                  : Math.max(0.15, analysis.openness);
-              visualProgress = transitionRatio;
-              updateChargeProgress(transitionRatio);
-
-              if (analysis.gesture === endPose) {
-                if (endPoseStartRef.current === 0) {
-                  endPoseStartRef.current = nowMs;
-                }
-                if (nowMs - endPoseStartRef.current >= TARGET_SETTLE_MS) {
-                  armedAtRef.current = 0;
-                  armPoseStartRef.current = 0;
-                  endPoseStartRef.current = 0;
-                  lastTriggerPoseRef.current = endPose;
-                  latchedUntilRef.current = nowMs + TRIGGER_COOLDOWN_MS;
-                  visualProgress = 1;
-                  updateChargeProgress(0);
-
-                  if (currentRole === 'sender') {
-                    updateHint('Captured & sent');
-                    onGrabRef.current();
-                  } else {
-                    updateHint('Revealed');
-                    onReleaseRef.current();
-                  }
-                }
-              } else {
-                endPoseStartRef.current = 0;
+              if (armPoseStartRef.current === 0) {
+                armPoseStartRef.current = nowMs;
               }
+              if (nowMs - armPoseStartRef.current >= ARM_HOLD_MS) {
+                armedAtRef.current = nowMs;
+                updateArmedState(true);
+                updateHint(
+                  currentRole === 'sender'
+                    ? 'Close fist to grab'
+                    : 'Open palm to reveal'
+                );
+              }
+            } else {
+              armPoseStartRef.current = 0;
             }
-          } else {
-            updateChargeProgress(0);
-            if (analysis.gesture !== startPose) {
-              updateHint(
-                currentRole === 'sender' ? 'Open Palm → Fist' : 'Fist → Open Palm'
-              );
+
+            if (armedAtRef.current > 0) {
+              if (nowMs - armedAtRef.current > ARM_WINDOW_MS) {
+                armedAtRef.current = 0;
+                endPoseStartRef.current = 0;
+                updateChargeProgress(0);
+                updateArmedState(false);
+                updateHint(
+                  currentRole === 'sender' ? 'Open Palm → Fist' : 'Fist → Open Palm'
+                );
+              } else {
+                const transitionRatio =
+                  currentRole === 'sender'
+                    ? Math.max(0.15, 1 - analysis.openness)
+                    : Math.max(0.15, analysis.openness);
+                visualProgress = transitionRatio;
+                updateChargeProgress(transitionRatio);
+
+                if (analysis.gesture === endPose) {
+                  if (endPoseStartRef.current === 0) {
+                    endPoseStartRef.current = nowMs;
+                  }
+                  if (nowMs - endPoseStartRef.current >= TARGET_SETTLE_MS) {
+                    armedAtRef.current = 0;
+                    armPoseStartRef.current = 0;
+                    endPoseStartRef.current = 0;
+                    lastTriggerPoseRef.current = endPose;
+                    latchedUntilRef.current = nowMs + TRIGGER_COOLDOWN_MS;
+                    visualProgress = 1;
+                    updateChargeProgress(0);
+                    updateArmedState(false);
+
+                    if (currentRole === 'sender') {
+                      updateHint('Captured & sent');
+                      onGrabRef.current();
+                    } else {
+                      updateHint('Revealed');
+                      onReleaseRef.current();
+                    }
+                  }
+                } else {
+                  endPoseStartRef.current = 0;
+                }
+              }
+            } else {
+              updateChargeProgress(0);
+              updateArmedState(false);
+              if (analysis.gesture !== startPose) {
+                updateHint(
+                  currentRole === 'sender' ? 'Open Palm → Fist' : 'Fist → Open Palm'
+                );
+              }
             }
           }
         }
@@ -483,13 +523,18 @@ export function useMediaPipeHands({
         if (armedAtRef.current > 0 && nowMs - armedAtRef.current > ARM_WINDOW_MS) {
           armedAtRef.current = 0;
           updateChargeProgress(0);
+          updateArmedState(false);
           updateHint(
-            roleRef.current === 'sender' ? 'Open Palm → Fist' : 'Fist → Open Palm'
+            pausedRef.current
+              ? 'Capture paused'
+              : roleRef.current === 'sender'
+                ? 'Open Palm → Fist'
+                : 'Fist → Open Palm'
           );
         }
       }
     },
-    [updateChargeProgress, updateHint]
+    [updateArmedState, updateChargeProgress, updateHint]
   );
 
   const startDetectionLoop = useCallback(() => {
@@ -776,6 +821,7 @@ export function useMediaPipeHands({
     statusMessage,
     backgroundNotice,
     gestureHint,
+    isGestureArmed,
     facingMode,
     isMirrored,
     chargeProgress,

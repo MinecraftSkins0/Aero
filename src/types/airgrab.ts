@@ -26,6 +26,12 @@ export interface CapturedScreenshot {
   timestamp: number;
 }
 
+export type OverlayMode = 'off' | 'in-app' | 'pip' | 'native';
+
+export type ScreenCaptureSource = 'none' | 'display-media' | 'native-bridge';
+
+export type BubbleStatus = 'Ready' | 'Active' | 'Capturing' | 'Sent' | 'Paused';
+
 export type PeerSignalMessage =
   | {
       type: 'ROLE_SYNC';

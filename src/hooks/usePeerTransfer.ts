@@ -7,11 +7,44 @@ import type {
 } from '../types/airgrab';
 
 const PEER_PREFIX = 'airgrab-v1-';
+const SESSION_KEY = 'aerosnap_peer_session';
 const MAX_CREATE_RETRIES = 3;
 const MAX_JOIN_RETRIES = 4;
 
+type PairingMode = 'none' | 'host' | 'guest';
+
 function randomRoomCode(): string {
   return String(Math.floor(1000 + Math.random() * 9000));
+}
+
+function savePeerSession(code: string, mode: PairingMode): void {
+  try {
+    if (code && mode !== 'none') {
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify({ code, mode }));
+    } else {
+      sessionStorage.removeItem(SESSION_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadPeerSession(): { code: string; mode: PairingMode } | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { code?: string; mode?: PairingMode };
+    if (
+      parsed.code &&
+      /^\d{4}$/.test(parsed.code) &&
+      (parsed.mode === 'host' || parsed.mode === 'guest')
+    ) {
+      return { code: parsed.code, mode: parsed.mode };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
 }
 
 interface UsePeerTransferOptions {
@@ -42,6 +75,16 @@ export function usePeerTransfer({
   const roleRef = useRef<DeviceRole>(role);
   const onMessageRef = useRef(onMessage);
 
+  const [roomCode, setRoomCode] = useState('');
+  const [connectionState, setConnectionState] =
+    useState<PeerConnectionState>('disconnected');
+  const [remoteRole, setRemoteRole] = useState<DeviceRole | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const modeRef = useRef<PairingMode>('none');
+  const roomCodeRef = useRef('');
+  const connectionStateRef = useRef<PeerConnectionState>('disconnected');
+
   useEffect(() => {
     roleRef.current = role;
   }, [role]);
@@ -50,11 +93,13 @@ export function usePeerTransfer({
     onMessageRef.current = onMessage;
   }, [onMessage]);
 
-  const [roomCode, setRoomCode] = useState('');
-  const [connectionState, setConnectionState] =
-    useState<PeerConnectionState>('disconnected');
-  const [remoteRole, setRemoteRole] = useState<DeviceRole | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  useEffect(() => {
+    roomCodeRef.current = roomCode;
+  }, [roomCode]);
+
+  useEffect(() => {
+    connectionStateRef.current = connectionState;
+  }, [connectionState]);
 
   const clientInstanceIdRef = useRef(Math.random().toString(36).slice(2, 8));
 
@@ -209,6 +254,9 @@ export function usePeerTransfer({
         preferredCode && /^\d{4}$/.test(preferredCode)
           ? preferredCode
           : randomRoomCode();
+      modeRef.current = 'host';
+      roomCodeRef.current = code;
+      savePeerSession(code, 'host');
       setRoomCode(code);
       setErrorMessage(null);
       setConnectionState('creating');
@@ -271,6 +319,9 @@ export function usePeerTransfer({
       }
 
       cleanup();
+      modeRef.current = 'guest';
+      roomCodeRef.current = code;
+      savePeerSession(code, 'guest');
       setRoomCode(code);
       setErrorMessage(null);
       setConnectionState('connecting');
@@ -329,6 +380,9 @@ export function usePeerTransfer({
   );
 
   const disconnect = useCallback(() => {
+    modeRef.current = 'none';
+    roomCodeRef.current = '';
+    savePeerSession('', 'none');
     cleanup();
     setRoomCode('');
     setErrorMessage(null);
@@ -362,23 +416,76 @@ export function usePeerTransfer({
     }
   }, [role, connectionState, sendSignal]);
 
+  // Restore pairing session automatically on mount if WebView reloaded during app switch
   useEffect(() => {
-    const handleVisibility = () => {
-      if (!document.hidden && peerRef.current && !peerRef.current.destroyed) {
-        if (peerRef.current.disconnected) {
-          try {
-            peerRef.current.reconnect();
-          } catch {
-            // ignore
-          }
+    const saved = loadPeerSession();
+    if (saved) {
+      if (saved.mode === 'host') {
+        createRoomInternal(saved.code, 0);
+      } else {
+        joinRoomInternal(saved.code, 0);
+      }
+    }
+  }, [createRoomInternal, joinRoomInternal]);
+
+  // Recover signaling & data channel seamlessly when returning from another app or screen lock
+  useEffect(() => {
+    const recoverPairing = () => {
+      if (document.visibilityState === 'hidden') return;
+      const code = roomCodeRef.current;
+      const mode = modeRef.current;
+      if (!code || mode === 'none') return;
+
+      if (bcRef.current) {
+        try {
+          bcRef.current.postMessage({
+            senderInstanceId: clientInstanceIdRef.current,
+            kind: 'HELLO',
+            role: roleRef.current,
+          });
+        } catch {
+          // ignore
+        }
+      }
+
+      const peer = peerRef.current;
+      if (!peer || peer.destroyed || connectionStateRef.current === 'error') {
+        if (mode === 'host') {
+          createRoomInternal(code, 0);
+        } else {
+          joinRoomInternal(code, 0);
+        }
+        return;
+      }
+
+      if (peer.disconnected) {
+        try {
+          peer.reconnect();
+        } catch {
+          // ignore
+        }
+      }
+
+      if (mode === 'guest' && (!connRef.current || !connRef.current.open)) {
+        try {
+          const hostId = `${PEER_PREFIX}${code}-host`;
+          const conn = peer.connect(hostId, { reliable: true });
+          attachConnection(conn);
+        } catch {
+          // ignore
         }
       }
     };
-    document.addEventListener('visibilitychange', handleVisibility);
+
+    document.addEventListener('visibilitychange', recoverPairing);
+    window.addEventListener('focus', recoverPairing);
+    window.addEventListener('online', recoverPairing);
     return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
+      document.removeEventListener('visibilitychange', recoverPairing);
+      window.removeEventListener('focus', recoverPairing);
+      window.removeEventListener('online', recoverPairing);
     };
-  }, []);
+  }, [attachConnection, createRoomInternal, joinRoomInternal]);
 
   useEffect(() => {
     mountedRef.current = true;

@@ -8,9 +8,17 @@ import {
   HardDrive,
   Layers,
   Mic,
+  Monitor,
   RefreshCw,
 } from 'lucide-react';
 import type { CameraPermissionState } from '../types/airgrab';
+import {
+  checkOverlaySupport,
+  getBridges,
+  hasNativeScreenCapture,
+  isCapacitorNative,
+  requestNativeOverlayPermission,
+} from '../utils/nativeBridge';
 
 type PermStatus =
   | 'granted'
@@ -23,47 +31,15 @@ type PermStatus =
 interface PermissionsSettingsViewProps {
   cameraState: CameraPermissionState;
   wakeLockActive: boolean;
+  overlayEnabled: boolean;
+  screenActive: boolean;
+  screenMessage: string | null;
   onEnableCamera: () => Promise<void>;
   onToggleWakeLock: () => Promise<void>;
+  onToggleOverlay: () => void;
+  onStartScreenShare: () => Promise<void>;
+  onStopScreenShare: () => void;
   onBack: () => void;
-}
-
-interface NativeBridge {
-  openAppSettings?: () => void;
-  requestOverlayPermission?: () => void;
-  canDrawOverlays?: () => boolean;
-  requestStoragePermission?: () => Promise<boolean> | boolean;
-  hasStoragePermission?: () => boolean;
-}
-
-interface CapacitorGlobal {
-  Plugins?: {
-    App?: { openSettings?: () => Promise<void> };
-    Camera?: {
-      checkPermissions?: () => Promise<{ camera?: string }>;
-      requestPermissions?: () => Promise<{ camera?: string }>;
-    };
-    Filesystem?: {
-      checkPermissions?: () => Promise<{ publicStorage?: string }>;
-      requestPermissions?: () => Promise<{ publicStorage?: string }>;
-    };
-    LocalNotifications?: {
-      checkPermissions?: () => Promise<{ display?: string }>;
-      requestPermissions?: () => Promise<{ display?: string }>;
-    };
-  };
-}
-
-function getBridges(): { android?: NativeBridge; cap?: CapacitorGlobal } {
-  const win = window as unknown as {
-    Android?: NativeBridge;
-    AndroidBridge?: NativeBridge;
-    Capacitor?: CapacitorGlobal;
-  };
-  return {
-    android: win.Android || win.AndroidBridge,
-    cap: win.Capacitor,
-  };
 }
 
 function statusBadgeClass(status: PermStatus): string {
@@ -102,15 +78,24 @@ function statusText(status: PermStatus): string {
 export function PermissionsSettingsView({
   cameraState,
   wakeLockActive,
+  overlayEnabled,
+  screenActive,
+  screenMessage,
   onEnableCamera,
   onToggleWakeLock,
+  onToggleOverlay,
+  onStartScreenShare,
+  onStopScreenShare,
   onBack,
 }: PermissionsSettingsViewProps) {
   const [camStatus, setCamStatus] = useState<PermStatus>('prompt');
   const [micStatus, setMicStatus] = useState<PermStatus>('prompt');
   const [storageStatus, setStorageStatus] = useState<PermStatus>('prompt');
   const [notifStatus, setNotifStatus] = useState<PermStatus>('prompt');
-  const [overlayStatus, setOverlayStatus] = useState<PermStatus>('unsupported');
+  const [overlayStatus, setOverlayStatus] = useState<PermStatus>('prompt');
+  const [screenCaptureStatus, setScreenCaptureStatus] =
+    useState<PermStatus>('prompt');
+  const [overlayModeLabel, setOverlayModeLabel] = useState<'native' | 'pip' | 'in-app'>('in-app');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -118,6 +103,7 @@ export function PermissionsSettingsView({
   const camDeniedOnceRef = useRef(false);
   const micDeniedOnceRef = useRef(false);
   const notifDismissedRef = useRef(false);
+  const screenDeniedOnceRef = useRef(false);
 
   const refreshStatuses = useCallback(async () => {
     const { android, cap } = getBridges();
@@ -264,21 +250,31 @@ export function PermissionsSettingsView({
     }
 
     // 5. Display Over Other Apps / Overlay
-    if (android?.canDrawOverlays) {
-      try {
-        setOverlayStatus(android.canDrawOverlays() ? 'granted' : 'prompt');
-      } catch {
-        setOverlayStatus('unsupported');
-      }
-    } else if (
-      typeof document !== 'undefined' &&
-      ('documentPictureInPicture' in window || document.pictureInPictureEnabled)
-    ) {
+    const overlaySupport = await checkOverlaySupport();
+    setOverlayModeLabel(overlaySupport.mode);
+    if (overlaySupport.status === 'granted') {
       setOverlayStatus('granted');
+    } else if (overlaySupport.status === 'prompt') {
+      setOverlayStatus('denied');
     } else {
-      setOverlayStatus('unsupported');
+      setOverlayStatus(overlayEnabled ? 'active' : 'unsupported');
     }
-  }, [cameraState]);
+
+    // 6. Screen Capture / MediaProjection
+    const supportsDisplayMedia =
+      typeof navigator !== 'undefined' &&
+      typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+    const supportsNativeScreen = hasNativeScreenCapture() || isCapacitorNative();
+
+    if (screenActive) {
+      screenDeniedOnceRef.current = false;
+      setScreenCaptureStatus('granted');
+    } else if (supportsNativeScreen || supportsDisplayMedia) {
+      setScreenCaptureStatus(screenDeniedOnceRef.current ? 'denied' : 'prompt');
+    } else {
+      setScreenCaptureStatus('unsupported');
+    }
+  }, [cameraState, overlayEnabled, screenActive]);
 
   // Real-time listeners: PermissionStatus.onchange + window focus + visibilitychange
   useEffect(() => {
@@ -491,44 +487,48 @@ export function PermissionsSettingsView({
   const handleOverlayAction = async () => {
     setBusyKey('overlay');
     setFeedback(null);
-    const { android } = getBridges();
+    const support = await checkOverlaySupport();
 
-    if (typeof android?.requestOverlayPermission === 'function') {
-      android.requestOverlayPermission();
+    if (support.mode === 'native' && support.status !== 'granted') {
+      const granted = await requestNativeOverlayPermission();
       await refreshStatuses();
+      setFeedback(
+        granted
+          ? 'Display over other apps allowed. Floating recorder bubble ready.'
+          : 'Enable "Display over other apps" for AeroSnap in the system screen that opened, then return here.'
+      );
       setBusyKey(null);
       return;
     }
 
-    const docPiP = (
-      window as unknown as {
-        documentPictureInPicture?: {
-          requestWindow?: (opts?: { width?: number; height?: number }) => Promise<Window>;
-        };
-      }
-    ).documentPictureInPicture;
+    onToggleOverlay();
+    await refreshStatuses();
+    setFeedback(
+      !overlayEnabled
+        ? support.mode === 'pip'
+          ? 'Floating recorder bubble enabled (supports pop-out mini window).'
+          : 'In-app floating recorder bubble enabled.'
+        : 'Floating recorder bubble turned off.'
+    );
+    setBusyKey(null);
+  };
 
-    if (typeof docPiP?.requestWindow === 'function') {
-      try {
-        const pipWin = await docPiP.requestWindow({ width: 320, height: 180 });
-        const box = pipWin.document.createElement('div');
-        box.style.fontFamily = 'sans-serif';
-        box.style.padding = '16px';
-        box.style.fontSize = '13px';
-        box.textContent = 'AeroSnap overlay ready. You can close this window.';
-        pipWin.document.body.replaceChildren(box);
-        setOverlayStatus('granted');
-        setFeedback('Floating overlay window tested and supported.');
-        setBusyKey(null);
-        return;
-      } catch {
-        // fallback message below
-      }
+  const handleScreenCaptureAction = async () => {
+    setBusyKey('screen');
+    setFeedback(null);
+    if (screenActive) {
+      onStopScreenShare();
+      await refreshStatuses();
+      setFeedback('Screen Capture stopped.');
+      setBusyKey(null);
+      return;
     }
 
-    setFeedback(
-      'Display over other apps is an Android system toggle. Tap Open App Settings or follow step 3 below.'
-    );
+    await onStartScreenShare();
+    // Re-check whether screenActive updated via ref/next tick
+    setTimeout(() => {
+      void refreshStatuses();
+    }, 60);
     setBusyKey(null);
   };
 
@@ -559,12 +559,12 @@ export function PermissionsSettingsView({
       </header>
 
       <main className="flex-1 max-w-xl w-full mx-auto px-4 py-6 flex flex-col gap-5">
-        {feedback && (
+        {(feedback || screenMessage) && (
           <div
             role="status"
             className="rounded-2xl border border-neutral-200 bg-neutral-50 px-4 py-3 text-xs text-neutral-700 leading-relaxed"
           >
-            {feedback}
+            {feedback || screenMessage}
           </div>
         )}
 
@@ -756,7 +756,11 @@ export function PermissionsSettingsView({
                   Display Over Other Apps
                 </div>
                 <div className="text-xs text-neutral-500">
-                  Overlay & screen capture
+                  {overlayModeLabel === 'native'
+                    ? 'Floating recorder bubble & system overlay'
+                    : overlayModeLabel === 'pip'
+                      ? 'Floating bubble & pop-out mini window'
+                      : 'Floating recorder bubble in app'}
                 </div>
               </div>
             </div>
@@ -766,15 +770,70 @@ export function PermissionsSettingsView({
                   overlayStatus
                 )}`}
               >
-                {overlayStatus === 'granted' ? 'Supported' : statusText(overlayStatus)}
+                {overlayStatus === 'granted'
+                  ? overlayEnabled
+                    ? 'Allowed · On'
+                    : 'Allowed'
+                  : overlayStatus === 'active'
+                    ? 'Bubble On'
+                    : overlayStatus === 'denied'
+                      ? 'Denied'
+                      : 'In-App Only'}
               </span>
               <button
                 type="button"
                 disabled={busyKey === 'overlay'}
                 onClick={() => void handleOverlayAction()}
-                className="min-h-[38px] px-3 rounded-xl border border-neutral-300 hover:bg-neutral-50 text-xs font-medium text-neutral-900 cursor-pointer disabled:opacity-50"
+                className="min-h-[38px] px-3 rounded-xl border border-neutral-300 hover:bg-neutral-50 text-xs font-medium text-neutral-900 cursor-pointer disabled:opacity-50 whitespace-nowrap"
               >
-                {busyKey === 'overlay' ? '...' : 'Allow'}
+                {busyKey === 'overlay'
+                  ? '...'
+                  : overlayStatus === 'denied'
+                    ? 'Allow'
+                    : overlayEnabled
+                      ? 'Hide Bubble'
+                      : 'Show Bubble'}
+              </button>
+            </div>
+          </div>
+
+          {/* Screen Capture / MediaProjection */}
+          <div className="p-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <Monitor className="w-4 h-4 text-neutral-700 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-neutral-950">
+                  Screen Capture
+                </div>
+                <div className="text-xs text-neutral-500">
+                  Capture other apps via MediaProjection
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-medium ${statusBadgeClass(
+                  screenActive ? 'granted' : screenCaptureStatus
+                )}`}
+              >
+                {screenActive
+                  ? 'Allowed'
+                  : statusText(screenCaptureStatus)}
+              </span>
+              <button
+                type="button"
+                disabled={busyKey === 'screen'}
+                onClick={() => {
+                  if (!screenActive) screenDeniedOnceRef.current = true;
+                  void handleScreenCaptureAction();
+                }}
+                className="min-h-[38px] px-3 rounded-xl border border-neutral-300 hover:bg-neutral-50 text-xs font-medium text-neutral-900 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {busyKey === 'screen'
+                  ? '...'
+                  : screenActive
+                    ? 'Stop'
+                    : 'Allow'}
               </button>
             </div>
           </div>
@@ -832,25 +891,29 @@ export function PermissionsSettingsView({
           className="rounded-2xl border border-neutral-200 bg-neutral-50 p-4 flex flex-col gap-2.5"
         >
           <h2 className="text-sm font-semibold text-neutral-950">
-            Manual Permission Steps (If Blocked)
+            How to Enable Overlay & Screen Capture
           </h2>
           <ol className="text-xs text-neutral-700 space-y-2 list-decimal list-inside leading-relaxed">
             <li>
-              Open device <strong>Settings → Apps → AeroSnap</strong> (or tap the{' '}
-              <strong>Lock / Site settings</strong> icon in your browser address bar).
+              <strong>Camera & Storage:</strong> Tap <strong>Allow</strong> above, or open{' '}
+              <strong>Settings → Apps → AeroSnap → Permissions</strong> and allow{' '}
+              <strong>Camera</strong> and <strong>Photos / Storage</strong>.
             </li>
             <li>
-              Open <strong>Permissions</strong> and set <strong>Camera</strong>,{' '}
-              <strong>Photos & Videos / Storage</strong>, and{' '}
-              <strong>Notifications</strong> to <strong>Allow</strong>.
+              <strong>Display over other apps:</strong> Tap <strong>Allow</strong> on{' '}
+              <strong>Display Over Other Apps</strong> above (or open{' '}
+              <strong>App info → Display over other apps</strong>) and switch it{' '}
+              <strong>On</strong> so the floating bubble stays visible outside AeroSnap.
             </li>
             <li>
-              In <strong>App info</strong>, enable{' '}
-              <strong>Display over other apps</strong> if prompted and set{' '}
-              <strong>Battery</strong> to <strong>Unrestricted</strong>.
+              <strong>Screen Capture:</strong> On Sender, tap <strong>Share Screen</strong>{' '}
+              and tap <strong>Start now / Allow</strong> on the Android screen-capture prompt.
+              Every <strong>Open Palm → Closed Fist</strong> gesture will then grab the active screen.
             </li>
             <li>
-              Return to AeroSnap — status badges refresh automatically.
+              <strong>Stay connected:</strong> Set <strong>Battery</strong> to{' '}
+              <strong>Unrestricted</strong> if your phone pauses background pairing, then return
+              to AeroSnap — all statuses update automatically.
             </li>
           </ol>
         </section>

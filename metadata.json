@@ -1,6 +1,10 @@
 {
-  "name": "AirGrab",
-  "description": "Magical air-gesture screenshot capture and peer-to-peer spatial transfer powered by MediaPipe HandLandmarker and WebRTC.",
-  "requestFramePermissions": ["camera"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "name": "Remix AeroSnap",
+  "description": "Magically grab, send, and catch screenshots between devices using futuristic AI-powered hand gestures and real-time hand tracking.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

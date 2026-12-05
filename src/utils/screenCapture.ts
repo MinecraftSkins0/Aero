@@ -40,6 +40,39 @@ export function captureFromDisplayVideo(
   };
 }
 
+export async function normalizeCapturedDataUrl(
+  rawDataUrl: string,
+  fallbackWidth = 1080,
+  fallbackHeight = 1920
+): Promise<CapturedScreenshot> {
+  const dataUrl = rawDataUrl.startsWith('data:')
+    ? rawDataUrl
+    : `data:image/jpeg;base64,${rawDataUrl}`;
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      resolve({
+        id: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        dataUrl,
+        width: img.naturalWidth || fallbackWidth,
+        height: img.naturalHeight || fallbackHeight,
+        timestamp: Date.now(),
+      });
+    };
+    img.onerror = () => {
+      resolve({
+        id: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        dataUrl,
+        width: fallbackWidth,
+        height: fallbackHeight,
+        timestamp: Date.now(),
+      });
+    };
+    img.src = dataUrl;
+  });
+}
+
 /**
  * Captures a clean composite snapshot of the active Sender dashboard/interface
  * (including live camera frame when active) when OS screen sharing is unavailable.

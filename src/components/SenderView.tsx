@@ -3,7 +3,10 @@ import {
   Camera,
   CheckCircle2,
   Hand,
+  Layers,
   Monitor,
+  Pause,
+  Play,
   Settings,
   SwitchCamera,
 } from 'lucide-react';
@@ -12,6 +15,7 @@ import type {
   CameraPermissionState,
   CapturedScreenshot,
   PeerConnectionState,
+  ScreenCaptureSource,
 } from '../types/airgrab';
 
 interface SenderViewProps {
@@ -26,10 +30,14 @@ interface SenderViewProps {
   facingMode: CameraFacingMode;
   isMirrored: boolean;
   screenActive: boolean;
+  screenSource: ScreenCaptureSource;
   screenMessage: string | null;
   peerState: PeerConnectionState;
   roomCode: string;
   chargeProgress: number;
+  captureArmed: boolean;
+  overlayEnabled: boolean;
+  overlayPermissionStatus: 'granted' | 'prompt' | 'unsupported';
   lastSent: CapturedScreenshot | null;
   sendStatus: string | null;
   onBack: () => void;
@@ -39,6 +47,9 @@ interface SenderViewProps {
   onStartScreenShare: () => void;
   onStopScreenShare: () => void;
   onGrab: () => void;
+  onToggleArmed: () => void;
+  onToggleOverlay: () => void;
+  onRequestOverlayPermission: () => void;
 }
 
 export function SenderView({
@@ -53,10 +64,14 @@ export function SenderView({
   facingMode,
   isMirrored,
   screenActive,
+  screenSource,
   screenMessage,
   peerState,
   roomCode,
   chargeProgress,
+  captureArmed,
+  overlayEnabled,
+  overlayPermissionStatus,
   lastSent,
   sendStatus,
   onBack,
@@ -66,21 +81,24 @@ export function SenderView({
   onStartScreenShare,
   onStopScreenShare,
   onGrab,
+  onToggleArmed,
+  onToggleOverlay,
+  onRequestOverlayPermission,
 }: SenderViewProps) {
   return (
     <div className="min-h-screen bg-white text-neutral-950 flex flex-col">
-      <header className="border-b border-neutral-200 px-4 h-14 flex items-center justify-between max-w-xl w-full mx-auto">
+      <header className="border-b border-neutral-200 px-4 h-14 flex items-center justify-between max-w-2xl w-full mx-auto">
         <button
           type="button"
           onClick={onBack}
-          className="min-h-[44px] min-w-[44px] -ml-2 px-2 flex items-center gap-1.5 text-sm font-medium text-neutral-700 hover:text-neutral-950 cursor-pointer"
+          className="min-h-[44px] min-w-[44px] -ml-2 px-2 flex items-center gap-1.5 text-sm font-medium text-neutral-700 hover:text-neutral-950 cursor-pointer whitespace-nowrap shrink-0"
         >
           <ArrowLeft className="w-4 h-4" />
           <span>Sender</span>
         </button>
 
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-mono text-neutral-500">
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="text-xs font-mono text-neutral-500 whitespace-nowrap">
             {peerState === 'connected'
               ? `Connected · ${roomCode}`
               : roomCode
@@ -98,7 +116,7 @@ export function SenderView({
         </div>
       </header>
 
-      <main className="flex-1 max-w-xl w-full mx-auto px-4 py-6 flex flex-col gap-4">
+      <main className="flex-1 max-w-2xl w-full mx-auto px-4 py-6 flex flex-col gap-4">
         {backgroundNotice && (
           <div
             role="status"
@@ -129,7 +147,7 @@ export function SenderView({
                 type="button"
                 onClick={onEnableCamera}
                 disabled={cameraState === 'requesting'}
-                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-neutral-950 hover:bg-neutral-800 text-white text-sm font-medium flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-neutral-950 hover:bg-neutral-800 text-white text-sm font-medium flex items-center gap-2 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 <Camera className="w-4 h-4" />
                 <span>
@@ -158,9 +176,11 @@ export function SenderView({
               <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-lg bg-white/95 border border-neutral-200 text-xs font-medium text-neutral-800">
                 {modelLoading
                   ? 'Loading AI...'
-                  : chargeProgress > 0
-                    ? `${gestureHint} · ${Math.round(chargeProgress * 100)}%`
-                    : statusMessage || gestureHint}
+                  : !captureArmed
+                    ? 'Paused · Tap Resume to arm'
+                    : chargeProgress > 0
+                      ? `${gestureHint} · ${Math.round(chargeProgress * 100)}%`
+                      : statusMessage || gestureHint}
               </div>
 
               <button
@@ -172,7 +192,7 @@ export function SenderView({
                     : 'Switch to front camera'
                 }
                 title={facingMode === 'user' ? 'Front camera' : 'Rear camera'}
-                className="absolute top-3 right-3 min-h-[40px] px-2.5 rounded-xl bg-white/95 hover:bg-white border border-neutral-200 text-xs font-medium text-neutral-800 flex items-center gap-1.5 cursor-pointer"
+                className="absolute top-3 right-3 min-h-[40px] px-2.5 rounded-xl bg-white/95 hover:bg-white border border-neutral-200 text-xs font-medium text-neutral-800 flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <SwitchCamera className="w-4 h-4" />
                 <span>{facingMode === 'user' ? 'Front' : 'Rear'}</span>
@@ -181,7 +201,7 @@ export function SenderView({
           )}
         </div>
 
-        {screenActive && (
+        {screenActive && screenSource === 'display-media' && (
           <video
             ref={setDisplayPreviewElement}
             autoPlay
@@ -191,11 +211,25 @@ export function SenderView({
           />
         )}
 
+        {screenActive && screenSource === 'native-bridge' && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-900 flex items-center justify-between gap-2">
+            <span>System screen capture active — Open Palm → Fist grabs any app</span>
+            <button
+              type="button"
+              onClick={onStopScreenShare}
+              className="text-xs font-semibold underline underline-offset-2 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Stop
+            </button>
+          </div>
+        )}
+
+        {/* Primary Capture & Screen Share Controls */}
         <div className="grid grid-cols-2 gap-3">
           <button
             type="button"
             onClick={screenActive ? onStopScreenShare : onStartScreenShare}
-            className={`min-h-[52px] px-4 rounded-2xl border text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors ${
+            className={`min-h-[52px] px-4 rounded-2xl border text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
               screenActive
                 ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
                 : 'bg-white border-neutral-300 text-neutral-900 hover:bg-neutral-50'
@@ -208,12 +242,65 @@ export function SenderView({
           <button
             type="button"
             onClick={onGrab}
-            className="min-h-[52px] px-4 rounded-2xl bg-neutral-950 hover:bg-neutral-800 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            className="min-h-[52px] px-4 rounded-2xl bg-neutral-950 hover:bg-neutral-800 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0"
           >
             <Hand className="w-4 h-4" />
             <span>Grab</span>
           </button>
         </div>
+
+        {/* Screen-Recorder Style Overlay & Gesture Arm Controls */}
+        <div className="grid grid-cols-2 gap-3">
+          <button
+            type="button"
+            onClick={onToggleArmed}
+            className={`min-h-[44px] px-3.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+              captureArmed
+                ? 'bg-neutral-50 border-neutral-300 text-neutral-900 hover:bg-neutral-100'
+                : 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+            }`}
+          >
+            {captureArmed ? (
+              <>
+                <Pause className="w-3.5 h-3.5" />
+                <span>Gesture Armed</span>
+              </>
+            ) : (
+              <>
+                <Play className="w-3.5 h-3.5" />
+                <span>Resume Gesture</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleOverlay}
+            className={`min-h-[44px] px-3.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+              overlayEnabled
+                ? 'bg-neutral-950 border-neutral-950 text-white hover:bg-neutral-800'
+                : 'bg-white border-neutral-200 text-neutral-800 hover:bg-neutral-50'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>{overlayEnabled ? 'Overlay Active' : 'Floating Bubble'}</span>
+          </button>
+        </div>
+
+        {overlayEnabled && overlayPermissionStatus === 'prompt' && (
+          <div className="rounded-xl border border-neutral-200 bg-neutral-50 px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <span className="text-xs text-neutral-700 leading-relaxed">
+              Allow Display over other apps to keep the floating bubble above other apps.
+            </span>
+            <button
+              type="button"
+              onClick={onRequestOverlayPermission}
+              className="min-h-[36px] px-3 rounded-lg bg-neutral-950 hover:bg-neutral-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Allow
+            </button>
+          </div>
+        )}
 
         {screenMessage && (
           <p role="status" className="text-xs text-neutral-600 px-1 leading-relaxed">
